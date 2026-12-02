@@ -1,214 +1,226 @@
 #pragma once
 #include "common.hpp"
-#include "tokenizer.hpp"
+#include "features.hpp"
 #include "linalg.hpp"
-#include <vector>
-#include <cstring>
-#include <cstdio>
+#include "thread_pool.hpp"
+#include "tokenizer.hpp"
+#include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <vector>
 
 namespace ngrc {
 
 struct NGRCConfig {
-    int vocab_size = 2000;
-    int d_model    = 128;
-    int k          = 4;
-    int p          = 2;
-    float beta     = 1.0f;
-    int svd_window = 5;       // окно совместной встречаемости для PPMI
-    int svd_tokens = 0;       // 0 = весь корпус для SVD (может быть медленно)
+    int   vocab_size = 2000;
+    int   d_model    = 128;
+    int   k          = 4;
+    int   p          = 2;
+    float beta       = 1.0f;
+    int   svd_window = 5;
+    int   svd_tokens = 0;
 };
 
 struct NGRCModel {
     NGRCConfig cfg;
-    std::vector<float> embed;   // [V x d_model]
-    std::vector<float> W_out;   // [V x D_phi]
+    std::vector<float> embed;   // [V x d_model] row-major
+    std::vector<float> W_out;   // [V x D_phi]   row-major
     int D_phi = 0;
 
-    // ---------- Инициализация эмбеддингов через PPMI + SVD ----------
-    void init_embed_svd(const std::vector<int32_t>& ids, int max_tokens = 0) {
-        int V = cfg.vocab_size;
-        int d = cfg.d_model;
-        int T = (int)ids.size();
-        if (max_tokens > 0 && T > max_tokens) T = max_tokens;
-        if (T < cfg.svd_window * 2) {
-            // Слишком мало данных — случайная инициализация
-            RNG rng(42);
-            embed.resize((size_t)V * d);
-            for (auto& v : embed) v = (rng.f32() - 0.5f) * 0.1f;
-            return;
-        }
-
-        printf("[ngrc] building co-occurrence matrix (window=%d, tokens=%d)...\n",
-               cfg.svd_window, T);
-
-        // 1. Матрица совместной встречаемости (разреженная через unordered_map)
-        //    Для V=2000 полная матрица 4M элементов — допустимо хранить плотно.
-        std::vector<float> cooc((size_t)V * V, 0.f);
-        int W = cfg.svd_window;
-        for (int t = 0; t < T; ++t) {
-            int center = ids[t];
-            for (int offset = -W; offset <= W; ++offset) {
-                if (offset == 0) continue;
-                int ctx = t + offset;
-                if (ctx < 0 || ctx >= T) continue;
-                int context = ids[ctx];
-                cooc[(size_t)center * V + context] += 1.f / std::abs(offset);
-            }
-            if ((t + 1) % 50000 == 0) printf("[ngrc]   cooc %d/%d\n", t + 1, T);
-        }
-
-        // 2. PPMI: log( p(i,j) / (p(i) p(j)) ), с обрезкой снизу нулём
-        double total = 0.0;
-        for (auto v : cooc) total += v;
-        if (total < 1.0) { total = 1.0; }
-        std::vector<double> row_sum(V, 0.0), col_sum(V, 0.0);
-        for (int i = 0; i < V; ++i) {
-            for (int j = 0; j < V; ++j) {
-                row_sum[i] += cooc[(size_t)i * V + j];
-                col_sum[j] += cooc[(size_t)i * V + j];
-            }
-        }
-        std::vector<float> ppmi((size_t)V * V, 0.f);
-        for (int i = 0; i < V; ++i) {
-            for (int j = 0; j < V; ++j) {
-                float c = cooc[(size_t)i * V + j];
-                if (c == 0.f) continue;
-                double pmi = std::log((c * total) / (row_sum[i] * col_sum[j] + 1e-12));
-                ppmi[(size_t)i * V + j] = std::max(0.f, (float)pmi);
-            }
-        }
-        printf("[ngrc] PPMI built, running truncated SVD (d=%d)...\n", d);
-
-        // 3. Усечённый SVD: U (V x d), S (d), V^T (d x V)
-        std::vector<float> U, S, Vt;
-        truncated_svd_power(ppmi, V, V, d, 50, 1e-4f, U, S, Vt);
-
-        // 4. Эмбеддинги = U * sqrt(S)  (стандартная практика)
-        embed.resize((size_t)V * d);
-        for (int i = 0; i < V; ++i) {
-            for (int j = 0; j < d; ++j) {
-                float s = (j < (int)S.size()) ? std::sqrt(std::max(0.f, S[j])) : 0.f;
-                embed[(size_t)i * d + j] = U[(size_t)i * d + j] * s;
-            }
-        }
-        printf("[ngrc] SVD embedding init done.\n");
-    }
-
-    // ---------- Размерность признаков ----------
     int feature_dim() const {
-        int d = cfg.d_model;
-        int linear = cfg.k * d;
-        int squares = (cfg.p >= 2) ? cfg.k * d : 0;
-        int adj_outer = (cfg.k - 1) * d * d;   // перекрёстные члены соседних позиций
-        return linear + squares + adj_outer;
+        return ngrc_feature_dim(cfg.d_model, cfg.k, cfg.p);
     }
 
-    // ---------- Построение признаков ----------
-    // tokens: [T], t — текущая позиция (индекс предсказываемого токена).
-    // out: [D_phi]
-    void build_features(const int32_t* tokens, int t, float* out) const {
-        int d = cfg.d_model;
-        int idx = 0;
-        // 1) Линейные + квадраты каждого задержанного токена
-        for (int delay = 0; delay < cfg.k; ++delay) {
-            const float* e = &embed[(size_t)tokens[t - delay] * d];
-            for (int i = 0; i < d; ++i) out[idx++] = e[i];
-            if (cfg.p >= 2)
-                for (int i = 0; i < d; ++i) out[idx++] = e[i] * e[i];
-        }
-        // 2) Перекрёстные члены: e_{t-delay} ⊗ e_{t-delay-1}
-        for (int delay = 0; delay + 1 < cfg.k; ++delay) {
-            const float* a = &embed[(size_t)tokens[t - delay] * d];
-            const float* b = &embed[(size_t)tokens[t - delay - 1] * d];
-            for (int i = 0; i < d; ++i) {
-                float ai = a[i];
-                for (int j = 0; j < d; ++j)
-                    out[idx++] = ai * b[j];
-            }
-        }
+    void init_embed_svd(const std::vector<int32_t>& ids, int max_tokens, ThreadPool& pool) {
+        embed = compute_ppmi_svd_embeddings(
+            ids, cfg.vocab_size, cfg.d_model, cfg.svd_window, max_tokens, "ngrc", pool);
     }
 
-    // ---------- Потоковое обучение ridge regression ----------
-    void train_ridge_streaming(const std::vector<int32_t>& ids, int max_tokens = 0) {
-        int T = (int)ids.size();
-        if (max_tokens > 0 && T > max_tokens) T = max_tokens;
-        int usable = T - cfg.k - 1;
+    void build_features(const int32_t* tokens, int pos, float* out) const {
+        ngrc_build_features(embed.data(), cfg.d_model, cfg.k, cfg.p, tokens, pos, out);
+    }
+
+    void train_ridge_streaming(const std::vector<int32_t>& ids, int max_tokens, ThreadPool& pool) {
+        int total_tokens = static_cast<int>(ids.size());
+        if (max_tokens > 0 && total_tokens > max_tokens) total_tokens = max_tokens;
+        int start_pos = cfg.k - 1;
+        int end_pos   = total_tokens - 1;
+        int usable    = end_pos - start_pos;
         if (usable <= 0) throw std::runtime_error("corpus too short for given k");
 
         D_phi = feature_dim();
         int V = cfg.vocab_size;
         int D = D_phi;
-        printf("[ngrc] streaming training: T=%d usable=%d D=%d V=%d\n", T, usable, D, V);
+        printf("[ngrc] blocked ridge training: T=%d usable=%d D=%d V=%d threads=%d\n",
+               total_tokens, usable, D, V, pool.num_threads());
 
-        std::vector<float> G((size_t)D * D, 0.f);
-        std::vector<float> B((size_t)V * D, 0.f);
-        std::vector<float> feat(D);
+        std::vector<float> G(static_cast<size_t>(D) * D, 0.0f);
+        std::vector<float> B(static_cast<size_t>(V) * D, 0.0f);
 
-        for (int t = cfg.k; t < T - 1; ++t) {
-            build_features(ids.data(), t, feat.data());
-            int target = ids[t + 1];
+        constexpr int BLOCK_SIZE = 256;
+        std::vector<float> phi(static_cast<size_t>(BLOCK_SIZE) * D);
+        std::vector<float> phi_t(static_cast<size_t>(D) * BLOCK_SIZE);
+        std::vector<int32_t> targets(static_cast<size_t>(BLOCK_SIZE));
 
-            for (int i = 0; i < D; ++i) {
-                float fi = feat[i];
-                float* Gi = &G[(size_t)i * D];
-                for (int j = 0; j <= i; ++j)
-                    Gi[j] += fi * feat[j];
+        int processed = 0;
+        int next_log  = 50000;
+
+        for (int block_pos = start_pos; block_pos < end_pos; block_pos += BLOCK_SIZE) {
+            int blk = std::min(BLOCK_SIZE, end_pos - block_pos);
+
+            // 1. Build feature block [blk x D] in parallel
+            pool.parallel_for(0, blk, [&](int64_t idx) {
+                int pos = block_pos + static_cast<int>(idx);
+                build_features(ids.data(), pos, &phi[static_cast<size_t>(idx) * D]);
+                targets[static_cast<size_t>(idx)] = ids[static_cast<size_t>(pos + 1)];
+            }, 8);
+
+            // 2. Transpose into [D x blk] for contiguous SIMD dot products
+            pool.parallel_for(0, D, [&](int64_t dim) {
+                float* dst = &phi_t[static_cast<size_t>(dim) * blk];
+                for (int sample = 0; sample < blk; ++sample) {
+                    dst[sample] = phi[static_cast<size_t>(sample) * D + dim];
+                }
+            }, 32);
+
+            // 3. Accumulate lower triangle of G += Phi^T * Phi with balanced row pairing
+            auto accum_row = [&](int row) {
+                const float* row_vec = &phi_t[static_cast<size_t>(row) * blk];
+                float* g_row = &G[static_cast<size_t>(row) * D];
+                for (int col = 0; col <= row; ++col) {
+                    const float* col_vec = &phi_t[static_cast<size_t>(col) * blk];
+                    float dot = 0.0f;
+                    for (int sample = 0; sample < blk; ++sample) {
+                        dot += row_vec[sample] * col_vec[sample];
+                    }
+                    g_row[col] += dot;
+                }
+            };
+
+            int pairs = (D + 1) / 2;
+            pool.parallel_for(0, pairs, [&](int64_t pair_idx) {
+                int row_lo = static_cast<int>(pair_idx);
+                int row_hi = D - 1 - static_cast<int>(pair_idx);
+                accum_row(row_lo);
+                if (row_hi != row_lo) accum_row(row_hi);
+            }, 8);
+
+            // 4. Accumulate B[target] += Phi[sample]
+            for (int sample = 0; sample < blk; ++sample) {
+                const float* src = &phi[static_cast<size_t>(sample) * D];
+                float* dst = &B[static_cast<size_t>(targets[static_cast<size_t>(sample)]) * D];
+                for (int dim = 0; dim < D; ++dim) dst[dim] += src[dim];
             }
-            float* Bt = &B[(size_t)target * D];
-            for (int i = 0; i < D; ++i) Bt[i] += feat[i];
 
-            if ((t - cfg.k + 1) % 50000 == 0)
-                printf("[ngrc]   %d/%d positions\n", t - cfg.k + 1, usable);
+            processed += blk;
+            if (processed >= next_log || processed == usable) {
+                printf("[ngrc]   %d/%d positions\n", processed, usable);
+                next_log = ((processed / 50000) + 1) * 50000;
+            }
         }
 
-        for (int i = 0; i < D; ++i)
-            for (int j = i + 1; j < D; ++j)
-                G[(size_t)j * D + i] = G[(size_t)i * D + j];
-
-        for (int i = 0; i < D; ++i) G[(size_t)i * D + i] += cfg.beta;
-
-        printf("[ngrc] solving linear system (D=%d)...\n", D);
-        W_out = solve_multi_rhs(G, D, B, V);
-        if (W_out.empty()) {
-            fprintf(stderr, "[ngrc] cholesky failed, retrying with jitter\n");
-            for (int i = 0; i < D; ++i) G[(size_t)i * D + i] += 1e-2f;
-            W_out = solve_multi_rhs(G, D, B, V);
-            if (W_out.empty()) throw std::runtime_error("cholesky failed after jitter");
+        // Properly mirror lower triangle -> upper triangle
+        for (int row = 0; row < D; ++row) {
+            for (int col = 0; col < row; ++col) {
+                G[static_cast<size_t>(col) * D + row] = G[static_cast<size_t>(row) * D + col];
+            }
         }
+        for (int dim = 0; dim < D; ++dim) {
+            G[static_cast<size_t>(dim) * D + dim] += cfg.beta;
+        }
+
+        printf("[ngrc] factorizing Gram matrix (D=%d)...\n", D);
+        std::vector<float> L = G;
+        bool ok = cholesky_factorize(L, D, pool);
+        if (!ok) {
+            const float jitters[3] = {1e-2f, 1e-1f, 1.0f};
+            for (float jitter : jitters) {
+                fprintf(stderr, "[ngrc] cholesky failed, retrying with jitter=%g\n", jitter);
+                L = G;
+                for (int dim = 0; dim < D; ++dim) {
+                    L[static_cast<size_t>(dim) * D + dim] += jitter;
+                }
+                if (cholesky_factorize(L, D, pool)) {
+                    ok = true;
+                    break;
+                }
+            }
+            if (!ok) throw std::runtime_error("cholesky failed after jitter retries");
+        }
+        // Free G before allocating Lt and W_out
+        std::vector<float>().swap(G);
+
+        printf("[ngrc] solving multi-RHS linear system (V=%d, D=%d)...\n", V, D);
+        W_out = cholesky_solve_multi_rhs(L, D, B, V, pool);
         printf("[ngrc] training done.\n");
     }
 
-    // ---------- Предсказание следующего токена ----------
-    int predict_next(const int32_t* context, float temperature = 0.8f, RNG* rng = nullptr) const {
+    int predict_next(const int32_t* context, float temperature, RNG* rng, ThreadPool* pool = nullptr) const {
         int D = D_phi;
-        std::vector<float> feat(D);
+        int V = cfg.vocab_size;
+        std::vector<float> feat(static_cast<size_t>(D));
         build_features(context, cfg.k - 1, feat.data());
 
-        std::vector<float> logits(cfg.vocab_size, 0.f);
-        for (int v = 0; v < cfg.vocab_size; ++v) {
-            float s = 0.f;
-            const float* w = &W_out[(size_t)v * D];
-            for (int i = 0; i < D; ++i) s += w[i] * feat[i];
-            logits[v] = s;
+        std::vector<float> logits(static_cast<size_t>(V), 0.0f);
+        auto compute_row = [&](int64_t tok) {
+            const float* w_row = &W_out[static_cast<size_t>(tok) * D];
+            float sum = 0.0f;
+            for (int dim = 0; dim < D; ++dim) sum += w_row[dim] * feat[static_cast<size_t>(dim)];
+            logits[static_cast<size_t>(tok)] = sum;
+        };
+
+        if (pool && pool->num_threads() > 1 && static_cast<int64_t>(V) * D >= 131072) {
+            pool->parallel_for(0, V, compute_row, 32);
+        } else {
+            for (int tok = 0; tok < V; ++tok) compute_row(tok);
         }
-        if (temperature <= 0.f) {
-            int best = 0;
-            for (int v = 1; v < cfg.vocab_size; ++v)
-                if (logits[v] > logits[best]) best = v;
-            return best;
+
+        return sample_from_logits(logits.data(), V, temperature, rng);
+    }
+
+    void save(FILE* f, const BPETokenizer& tok) const {
+        const char magic[4] = {'N', 'G', 'R', '3'};
+        write_exact(f, magic, 4);
+        write_i32(f, cfg.vocab_size);
+        write_i32(f, cfg.d_model);
+        write_i32(f, cfg.k);
+        write_i32(f, cfg.p);
+        write_f32(f, cfg.beta);
+        write_i32(f, cfg.svd_window);
+        write_i32(f, cfg.svd_tokens);
+        write_i32(f, D_phi);
+        write_f32_vec(f, embed);
+        write_f32_vec(f, W_out);
+        tok.save(f);
+    }
+
+    static void load(FILE* f, NGRCModel& model, BPETokenizer& tok) {
+        char magic[4] = {};
+        read_exact(f, magic, 4);
+        if (memcmp(magic, "NGR3", 4) != 0) {
+            throw std::runtime_error("unsupported or legacy NGRC format (expected NGR3)");
         }
-        float mx = -1e30f;
-        for (float l : logits) if (l > mx) mx = l;
-        float sum = 0.f;
-        for (auto& l : logits) { l = std::exp((l - mx) / temperature); sum += l; }
-        float r = (rng ? rng->f32() : 0.5f) * sum;
-        float cum = 0.f;
-        for (int v = 0; v < cfg.vocab_size; ++v) {
-            cum += logits[v];
-            if (cum >= r) return v;
+        model.cfg.vocab_size = read_i32(f);
+        model.cfg.d_model    = read_i32(f);
+        model.cfg.k          = read_i32(f);
+        model.cfg.p          = read_i32(f);
+        model.cfg.beta       = read_f32(f);
+        model.cfg.svd_window = read_i32(f);
+        model.cfg.svd_tokens = read_i32(f);
+        model.D_phi          = read_i32(f);
+
+        if (model.cfg.vocab_size <= 0 || model.cfg.d_model <= 0 || model.cfg.k <= 0 ||
+            model.D_phi != model.feature_dim()) {
+            throw std::runtime_error("invalid NGRC model dimensions");
         }
-        return cfg.vocab_size - 1;
+
+        size_t V = static_cast<size_t>(model.cfg.vocab_size);
+        size_t d = static_cast<size_t>(model.cfg.d_model);
+        size_t D = static_cast<size_t>(model.D_phi);
+        read_f32_vec(f, model.embed, V * d);
+        read_f32_vec(f, model.W_out, V * D);
+        tok.load(f);
     }
 };
 
