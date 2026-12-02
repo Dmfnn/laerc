@@ -1,124 +1,308 @@
 #pragma once
 #include "common.hpp"
-#include <unordered_map>
 #include <algorithm>
+#include <queue>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace ngrc {
 
 struct BPETokenizer {
-    std::vector<std::pair<int32_t,int32_t>> merges;
+    std::vector<std::pair<int32_t, int32_t>> merges;
     std::vector<std::string> byte_strings;
+    std::unordered_map<uint64_t, int32_t> merge_rank;
 
-    int vocab_size() const { return 256 + (int)merges.size(); }
+    static inline uint64_t pack_pair(int32_t left, int32_t right) {
+        return (static_cast<uint64_t>(static_cast<uint32_t>(left)) << 32) |
+               static_cast<uint32_t>(right);
+    }
 
-    void rebuild_decode_table() {
-        byte_strings.assign(vocab_size(), std::string());
-        for (int i = 0; i < 256; ++i) byte_strings[i] = std::string(1, (char)(uint8_t)i);
-        for (size_t m = 0; m < merges.size(); ++m) {
-            int a = merges[m].first, b = merges[m].second;
-            byte_strings[256 + m] = byte_strings[a] + byte_strings[b];
+    int vocab_size() const { return 256 + static_cast<int>(merges.size()); }
+
+    void rebuild_tables() {
+        byte_strings.assign(static_cast<size_t>(vocab_size()), std::string());
+        for (int byte_val = 0; byte_val < 256; ++byte_val) {
+            byte_strings[static_cast<size_t>(byte_val)] =
+                std::string(1, static_cast<char>(static_cast<uint8_t>(byte_val)));
+        }
+        merge_rank.clear();
+        merge_rank.reserve(merges.size() * 2 + 16);
+        for (size_t idx = 0; idx < merges.size(); ++idx) {
+            int32_t left  = merges[idx].first;
+            int32_t right = merges[idx].second;
+            int32_t limit = 256 + static_cast<int32_t>(idx);
+            if (left < 0 || left >= limit || right < 0 || right >= limit) {
+                throw std::runtime_error("corrupted BPE merge table");
+            }
+            byte_strings[static_cast<size_t>(limit)] =
+                byte_strings[static_cast<size_t>(left)] + byte_strings[static_cast<size_t>(right)];
+            merge_rank[pack_pair(left, right)] = static_cast<int32_t>(idx);
         }
     }
 
     void train(const std::string& text, int target_vocab, int max_train_bytes) {
         if (target_vocab <= 256) throw std::runtime_error("target_vocab must be > 256");
-        size_t n_train = std::min((size_t)max_train_bytes, text.size());
+        size_t n_train = std::min(static_cast<size_t>(max_train_bytes), text.size());
         printf("[bpe] training on %zu bytes, target vocab = %d\n", n_train, target_vocab);
 
-        std::vector<int32_t> ids;
-        ids.reserve(n_train);
-        for (size_t i = 0; i < n_train; ++i) ids.push_back((uint8_t)text[i]);
-
-        int n_merges = target_vocab - 256;
         merges.clear();
-        merges.reserve(n_merges);
+        int n_merges = target_vocab - 256;
+        merges.reserve(static_cast<size_t>(n_merges));
 
-        for (int m = 0; m < n_merges; ++m) {
-            if (ids.size() < 2) break;
-            std::unordered_map<uint64_t, int32_t> counts;
-            counts.reserve(ids.size());
-            for (size_t i = 0; i + 1 < ids.size(); ++i) {
-                uint64_t key = ((uint64_t)(uint32_t)ids[i] << 32) | (uint32_t)ids[i + 1];
-                counts[key]++;
+        if (n_train < 2) {
+            rebuild_tables();
+            printf("[bpe] done: vocab=%d\n", vocab_size());
+            return;
+        }
+
+        std::vector<int32_t> val(n_train);
+        std::vector<int32_t> prev_idx(n_train);
+        std::vector<int32_t> next_idx(n_train);
+        std::vector<uint8_t> alive(n_train, 1);
+
+        for (size_t idx = 0; idx < n_train; ++idx) {
+            val[idx]      = static_cast<uint8_t>(text[idx]);
+            prev_idx[idx] = static_cast<int32_t>(idx) - 1;
+            next_idx[idx] = (idx + 1 < n_train) ? static_cast<int32_t>(idx + 1) : -1;
+        }
+
+        std::unordered_map<uint64_t, int32_t> counts;
+        std::unordered_map<uint64_t, std::vector<int32_t>> positions;
+        counts.reserve(65536);
+        positions.reserve(65536);
+
+        for (size_t idx = 0; idx + 1 < n_train; ++idx) {
+            uint64_t key = pack_pair(val[idx], val[idx + 1]);
+            counts[key]++;
+            positions[key].push_back(static_cast<int32_t>(idx));
+        }
+
+        struct HeapEntry {
+            int32_t count;
+            uint64_t key;
+            bool operator<(const HeapEntry& other) const {
+                if (count != other.count) return count < other.count;
+                return key > other.key;
             }
-            if (counts.empty()) break;
+        };
+
+        std::priority_queue<HeapEntry> heap;
+        for (const auto& entry : counts) {
+            if (entry.second >= 2) heap.push({entry.second, entry.first});
+        }
+
+        std::vector<uint64_t> dirty_keys;
+        dirty_keys.reserve(1024);
+
+        for (int merge_idx = 0; merge_idx < n_merges; ++merge_idx) {
             uint64_t best_key = 0;
             int32_t best_cnt = 0;
-            for (auto& kv : counts)
-                if (kv.second > best_cnt) { best_cnt = kv.second; best_key = kv.first; }
+            while (!heap.empty()) {
+                HeapEntry top = heap.top();
+                heap.pop();
+                auto found = counts.find(top.key);
+                if (found == counts.end() || found->second != top.count) continue;
+                best_key = top.key;
+                best_cnt = top.count;
+                break;
+            }
             if (best_cnt < 2) break;
 
-            int32_t a = (int32_t)(best_key >> 32);
-            int32_t b = (int32_t)(best_key & 0xFFFFFFFFu);
-            int32_t new_id = 256 + m;
-            merges.push_back({a, b});
+            int32_t tok_a  = static_cast<int32_t>(best_key >> 32);
+            int32_t tok_b  = static_cast<int32_t>(best_key & 0xFFFFFFFFu);
+            int32_t new_id = 256 + merge_idx;
+            merges.push_back({tok_a, tok_b});
 
-            std::vector<int32_t> next;
-            next.reserve(ids.size());
-            for (size_t i = 0; i < ids.size(); ) {
-                if (i + 1 < ids.size() && ids[i] == a && ids[i + 1] == b) {
-                    next.push_back(new_id); i += 2;
-                } else { next.push_back(ids[i]); i += 1; }
+            auto pos_it = positions.find(best_key);
+            if (pos_it == positions.end()) break;
+            std::vector<int32_t> occ = std::move(pos_it->second);
+            positions.erase(pos_it);
+
+            std::sort(occ.begin(), occ.end());
+            occ.erase(std::unique(occ.begin(), occ.end()), occ.end());
+
+            dirty_keys.clear();
+            auto adjust_count = [&](uint64_t key, int32_t delta) {
+                counts[key] += delta;
+                dirty_keys.push_back(key);
+            };
+
+            for (int32_t left : occ) {
+                if (!alive[static_cast<size_t>(left)]) continue;
+                int32_t right = next_idx[static_cast<size_t>(left)];
+                if (right < 0 || !alive[static_cast<size_t>(right)]) continue;
+                if (val[static_cast<size_t>(left)] != tok_a ||
+                    val[static_cast<size_t>(right)] != tok_b) {
+                    continue;
+                }
+
+                int32_t before = prev_idx[static_cast<size_t>(left)];
+                int32_t after  = next_idx[static_cast<size_t>(right)];
+
+                if (before >= 0) {
+                    adjust_count(pack_pair(val[static_cast<size_t>(before)], tok_a), -1);
+                }
+                adjust_count(best_key, -1);
+                if (after >= 0) {
+                    adjust_count(pack_pair(tok_b, val[static_cast<size_t>(after)]), -1);
+                }
+
+                val[static_cast<size_t>(left)] = new_id;
+                alive[static_cast<size_t>(right)] = 0;
+                next_idx[static_cast<size_t>(left)] = after;
+                if (after >= 0) prev_idx[static_cast<size_t>(after)] = left;
+
+                if (before >= 0) {
+                    uint64_t new_left = pack_pair(val[static_cast<size_t>(before)], new_id);
+                    adjust_count(new_left, 1);
+                    positions[new_left].push_back(before);
+                }
+                if (after >= 0) {
+                    uint64_t new_right = pack_pair(new_id, val[static_cast<size_t>(after)]);
+                    adjust_count(new_right, 1);
+                    positions[new_right].push_back(left);
+                }
             }
-            ids.swap(next);
-            if ((m + 1) % 500 == 0 || m + 1 == n_merges)
-                printf("[bpe] merge %d/%d (best pair count = %d)\n", m + 1, n_merges, best_cnt);
+
+            std::sort(dirty_keys.begin(), dirty_keys.end());
+            dirty_keys.erase(std::unique(dirty_keys.begin(), dirty_keys.end()), dirty_keys.end());
+            for (uint64_t key : dirty_keys) {
+                auto it = counts.find(key);
+                if (it == counts.end()) continue;
+                if (it->second >= 2) {
+                    heap.push({it->second, key});
+                } else if (it->second <= 0) {
+                    counts.erase(it);
+                    positions.erase(key);
+                }
+            }
+
+            if ((merge_idx + 1) % 500 == 0 || merge_idx + 1 == n_merges) {
+                printf("[bpe] merge %d/%d (best pair count = %d)\n",
+                       merge_idx + 1, n_merges, best_cnt);
+            }
         }
-        rebuild_decode_table();
+
+        rebuild_tables();
         printf("[bpe] done: vocab=%d\n", vocab_size());
     }
 
-    std::vector<int32_t> encode(const std::string& s) const {
-        std::vector<int32_t> ids;
-        ids.reserve(s.size());
-        for (unsigned char c : s) ids.push_back((int32_t)c);
-        for (size_t m = 0; m < merges.size(); ++m) {
-            if (ids.size() < 2) break;
-            int32_t a = merges[m].first, b = merges[m].second;
-            int32_t nid = 256 + (int32_t)m;
-            std::vector<int32_t> next;
-            next.reserve(ids.size());
-            for (size_t i = 0; i < ids.size(); ) {
-                if (i + 1 < ids.size() && ids[i] == a && ids[i + 1] == b) {
-                    next.push_back(nid); i += 2;
-                } else { next.push_back(ids[i]); i += 1; }
-            }
-            ids.swap(next);
+    // Exact O(N log N) BPE encoding identical to sequential merge application.
+    std::vector<int32_t> encode(const std::string& text) const {
+        size_t len = text.size();
+        if (len == 0) return {};
+        if (len == 1 || merges.empty()) {
+            std::vector<int32_t> out;
+            out.reserve(len);
+            for (unsigned char ch : text) out.push_back(static_cast<int32_t>(ch));
+            return out;
         }
-        return ids;
+
+        std::vector<int32_t> val(len);
+        std::vector<int32_t> prev_idx(len);
+        std::vector<int32_t> next_idx(len);
+        std::vector<uint8_t> alive(len, 1);
+
+        for (size_t idx = 0; idx < len; ++idx) {
+            val[idx]      = static_cast<unsigned char>(text[idx]);
+            prev_idx[idx] = static_cast<int32_t>(idx) - 1;
+            next_idx[idx] = (idx + 1 < len) ? static_cast<int32_t>(idx + 1) : -1;
+        }
+
+        struct Candidate {
+            int32_t rank;
+            int32_t pos;
+            bool operator>(const Candidate& other) const {
+                if (rank != other.rank) return rank > other.rank;
+                return pos > other.pos;
+            }
+        };
+
+        std::priority_queue<Candidate, std::vector<Candidate>, std::greater<Candidate>> heap;
+        for (size_t idx = 0; idx + 1 < len; ++idx) {
+            auto it = merge_rank.find(pack_pair(val[idx], val[idx + 1]));
+            if (it != merge_rank.end()) {
+                heap.push({it->second, static_cast<int32_t>(idx)});
+            }
+        }
+
+        while (!heap.empty()) {
+            Candidate cand = heap.top();
+            heap.pop();
+
+            int32_t left = cand.pos;
+            if (!alive[static_cast<size_t>(left)]) continue;
+            int32_t right = next_idx[static_cast<size_t>(left)];
+            if (right < 0 || !alive[static_cast<size_t>(right)]) continue;
+
+            auto it = merge_rank.find(pack_pair(val[static_cast<size_t>(left)],
+                                                val[static_cast<size_t>(right)]));
+            if (it == merge_rank.end() || it->second != cand.rank) continue;
+
+            int32_t before = prev_idx[static_cast<size_t>(left)];
+            int32_t after  = next_idx[static_cast<size_t>(right)];
+
+            val[static_cast<size_t>(left)]  = 256 + cand.rank;
+            alive[static_cast<size_t>(right)] = 0;
+            next_idx[static_cast<size_t>(left)] = after;
+            if (after >= 0) prev_idx[static_cast<size_t>(after)] = left;
+
+            if (before >= 0) {
+                auto prev_it = merge_rank.find(pack_pair(val[static_cast<size_t>(before)],
+                                                         val[static_cast<size_t>(left)]));
+                if (prev_it != merge_rank.end()) {
+                    heap.push({prev_it->second, before});
+                }
+            }
+            if (after >= 0) {
+                auto next_it = merge_rank.find(pack_pair(val[static_cast<size_t>(left)],
+                                                         val[static_cast<size_t>(after)]));
+                if (next_it != merge_rank.end()) {
+                    heap.push({next_it->second, left});
+                }
+            }
+        }
+
+        std::vector<int32_t> out;
+        out.reserve(len / 2 + 1);
+        for (int32_t idx = 0; idx >= 0; idx = next_idx[static_cast<size_t>(idx)]) {
+            out.push_back(val[static_cast<size_t>(idx)]);
+        }
+        return out;
     }
 
     std::string decode(int id) const {
-        if (id < 0 || id >= (int)byte_strings.size()) return {};
-        return byte_strings[id];
+        if (id < 0 || id >= static_cast<int>(byte_strings.size())) return {};
+        return byte_strings[static_cast<size_t>(id)];
     }
 
     std::string decode_seq(const std::vector<int32_t>& ids) const {
         std::string out;
-        for (int id : ids) out += decode(id);
+        for (int32_t id : ids) out += decode(id);
         return out;
     }
 
     void save(FILE* f) const {
-        int32_t n = (int32_t)merges.size();
-        fwrite(&n, 4, 1, f);
-        for (auto& m : merges) {
-            int32_t ab[2] = {m.first, m.second};
-            fwrite(ab, 4, 2, f);
+        write_i32(f, static_cast<int32_t>(merges.size()));
+        for (const auto& pair : merges) {
+            int32_t ab[2] = {pair.first, pair.second};
+            write_exact(f, ab, sizeof(ab));
         }
     }
 
     void load(FILE* f) {
-        int32_t n = 0;
-        if (fread(&n, 4, 1, f) != 1 || n < 0 || n > 1000000)
+        int32_t count = read_i32(f);
+        if (count < 0 || count > 1000000) {
             throw std::runtime_error("bad merge count");
-        merges.resize(n);
-        for (int32_t i = 0; i < n; ++i) {
-            int32_t ab[2];
-            if (fread(ab, 4, 2, f) != 2) throw std::runtime_error("truncated merges");
-            merges[i] = {ab[0], ab[1]};
         }
-        rebuild_decode_table();
+        merges.resize(static_cast<size_t>(count));
+        for (int32_t idx = 0; idx < count; ++idx) {
+            int32_t ab[2] = {0, 0};
+            read_exact(f, ab, sizeof(ab));
+            merges[static_cast<size_t>(idx)] = {ab[0], ab[1]};
+        }
+        rebuild_tables();
     }
 };
 
