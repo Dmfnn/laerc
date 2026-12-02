@@ -1,5 +1,6 @@
 #pragma once
 #include "common.hpp"
+#include "cuda_backend.hpp"
 #include "linalg.hpp"
 #include "thread_pool.hpp"
 #include <algorithm>
@@ -45,7 +46,8 @@ inline std::vector<float> compute_ppmi_svd_embeddings(
     int vocab_size, int d_model,
     int svd_window, int max_tokens,
     const char* log_tag,
-    ThreadPool& pool)
+    ThreadPool& pool,
+    bool use_cuda = false)
 {
     int total_tokens = static_cast<int>(ids.size());
     if (max_tokens > 0 && total_tokens > max_tokens) total_tokens = max_tokens;
@@ -88,7 +90,6 @@ inline std::vector<float> compute_ppmi_svd_embeddings(
         row_sum[static_cast<size_t>(row)] = sum;
     }, 32);
 
-    // Co-occurrence matrix is symmetric by construction, so col_sum == row_sum.
     double total_weight = 0.0;
     for (double val : row_sum) total_weight += val;
     if (total_weight < 1.0) total_weight = 1.0;
@@ -106,10 +107,15 @@ inline std::vector<float> compute_ppmi_svd_embeddings(
         }
     }, 32);
 
-    printf("[%s] PPMI done, running truncated SVD (d=%d)...\n", log_tag, d_model);
+    printf("[%s] PPMI done, running truncated SVD on %s (d=%d)...\n",
+           log_tag, use_cuda ? "CUDA" : "CPU", d_model);
 
     std::vector<float> U, S, V;
-    truncated_svd_power(cooc, vocab_size, vocab_size, d_model, 50, 1e-4f, U, S, V, pool);
+    if (use_cuda) {
+        cuda::truncated_svd_power_gpu(cooc, vocab_size, vocab_size, d_model, 50, 1e-4f, U, S, V);
+    } else {
+        truncated_svd_power(cooc, vocab_size, vocab_size, d_model, 50, 1e-4f, U, S, V, pool);
+    }
 
     // U is row-major [vocab_size x d_model], matching embed layout directly.
     std::vector<float> sqrt_s(static_cast<size_t>(d_model), 0.0f);

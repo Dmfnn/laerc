@@ -1,5 +1,6 @@
 #pragma once
 #include "common.hpp"
+#include "cuda_backend.hpp"
 #include "features.hpp"
 #include "linalg.hpp"
 #include "thread_pool.hpp"
@@ -32,16 +33,22 @@ struct NGRCModel {
         return ngrc_feature_dim(cfg.d_model, cfg.k, cfg.p);
     }
 
-    void init_embed_svd(const std::vector<int32_t>& ids, int max_tokens, ThreadPool& pool) {
+    void init_embed_svd(
+        const std::vector<int32_t>& ids, int max_tokens,
+        ThreadPool& pool, bool use_cuda = false)
+    {
         embed = compute_ppmi_svd_embeddings(
-            ids, cfg.vocab_size, cfg.d_model, cfg.svd_window, max_tokens, "ngrc", pool);
+            ids, cfg.vocab_size, cfg.d_model, cfg.svd_window, max_tokens, "ngrc", pool, use_cuda);
     }
 
     void build_features(const int32_t* tokens, int pos, float* out) const {
         ngrc_build_features(embed.data(), cfg.d_model, cfg.k, cfg.p, tokens, pos, out);
     }
 
-    void train_ridge_streaming(const std::vector<int32_t>& ids, int max_tokens, ThreadPool& pool) {
+    void train_ridge_streaming(
+        const std::vector<int32_t>& ids, int max_tokens,
+        ThreadPool& pool, bool use_cuda = false)
+    {
         int total_tokens = static_cast<int>(ids.size());
         if (max_tokens > 0 && total_tokens > max_tokens) total_tokens = max_tokens;
         int start_pos = cfg.k - 1;
@@ -52,71 +59,78 @@ struct NGRCModel {
         D_phi = feature_dim();
         int V = cfg.vocab_size;
         int D = D_phi;
-        printf("[ngrc] blocked ridge training: T=%d usable=%d D=%d V=%d threads=%d\n",
-               total_tokens, usable, D, V, pool.num_threads());
 
-        std::vector<float> G(static_cast<size_t>(D) * D, 0.0f);
-        std::vector<float> B(static_cast<size_t>(V) * D, 0.0f);
+        std::vector<float> G;
+        std::vector<float> B;
 
-        constexpr int BLOCK_SIZE = 256;
-        std::vector<float> phi(static_cast<size_t>(BLOCK_SIZE) * D);
-        std::vector<float> phi_t(static_cast<size_t>(D) * BLOCK_SIZE);
-        std::vector<int32_t> targets(static_cast<size_t>(BLOCK_SIZE));
+        if (use_cuda) {
+            printf("[ngrc] CUDA ridge accumulation: T=%d usable=%d D=%d V=%d\n",
+                   total_tokens, usable, D, V);
+            cuda::ngrc_accumulate_gram_gpu(
+                embed, cfg.d_model, cfg.k, cfg.p, V, D, ids, start_pos, end_pos, G, B);
+        } else {
+            printf("[ngrc] blocked ridge training: T=%d usable=%d D=%d V=%d threads=%d\n",
+                   total_tokens, usable, D, V, pool.num_threads());
 
-        int processed = 0;
-        int next_log  = 50000;
+            G.assign(static_cast<size_t>(D) * D, 0.0f);
+            B.assign(static_cast<size_t>(V) * D, 0.0f);
 
-        for (int block_pos = start_pos; block_pos < end_pos; block_pos += BLOCK_SIZE) {
-            int blk = std::min(BLOCK_SIZE, end_pos - block_pos);
+            constexpr int BLOCK_SIZE = 256;
+            std::vector<float> phi(static_cast<size_t>(BLOCK_SIZE) * D);
+            std::vector<float> phi_t(static_cast<size_t>(D) * BLOCK_SIZE);
+            std::vector<int32_t> targets(static_cast<size_t>(BLOCK_SIZE));
 
-            // 1. Build feature block [blk x D] in parallel
-            pool.parallel_for(0, blk, [&](int64_t idx) {
-                int pos = block_pos + static_cast<int>(idx);
-                build_features(ids.data(), pos, &phi[static_cast<size_t>(idx) * D]);
-                targets[static_cast<size_t>(idx)] = ids[static_cast<size_t>(pos + 1)];
-            }, 8);
+            int processed = 0;
+            int next_log  = 50000;
 
-            // 2. Transpose into [D x blk] for contiguous SIMD dot products
-            pool.parallel_for(0, D, [&](int64_t dim) {
-                float* dst = &phi_t[static_cast<size_t>(dim) * blk];
-                for (int sample = 0; sample < blk; ++sample) {
-                    dst[sample] = phi[static_cast<size_t>(sample) * D + dim];
-                }
-            }, 32);
+            for (int block_pos = start_pos; block_pos < end_pos; block_pos += BLOCK_SIZE) {
+                int blk = std::min(BLOCK_SIZE, end_pos - block_pos);
 
-            // 3. Accumulate lower triangle of G += Phi^T * Phi with balanced row pairing
-            auto accum_row = [&](int row) {
-                const float* row_vec = &phi_t[static_cast<size_t>(row) * blk];
-                float* g_row = &G[static_cast<size_t>(row) * D];
-                for (int col = 0; col <= row; ++col) {
-                    const float* col_vec = &phi_t[static_cast<size_t>(col) * blk];
-                    float dot = 0.0f;
+                pool.parallel_for(0, blk, [&](int64_t idx) {
+                    int pos = block_pos + static_cast<int>(idx);
+                    build_features(ids.data(), pos, &phi[static_cast<size_t>(idx) * D]);
+                    targets[static_cast<size_t>(idx)] = ids[static_cast<size_t>(pos + 1)];
+                }, 8);
+
+                pool.parallel_for(0, D, [&](int64_t dim) {
+                    float* dst = &phi_t[static_cast<size_t>(dim) * blk];
                     for (int sample = 0; sample < blk; ++sample) {
-                        dot += row_vec[sample] * col_vec[sample];
+                        dst[sample] = phi[static_cast<size_t>(sample) * D + dim];
                     }
-                    g_row[col] += dot;
+                }, 32);
+
+                auto accum_row = [&](int row) {
+                    const float* row_vec = &phi_t[static_cast<size_t>(row) * blk];
+                    float* g_row = &G[static_cast<size_t>(row) * D];
+                    for (int col = 0; col <= row; ++col) {
+                        const float* col_vec = &phi_t[static_cast<size_t>(col) * blk];
+                        float dot = 0.0f;
+                        for (int sample = 0; sample < blk; ++sample) {
+                            dot += row_vec[sample] * col_vec[sample];
+                        }
+                        g_row[col] += dot;
+                    }
+                };
+
+                int pairs = (D + 1) / 2;
+                pool.parallel_for(0, pairs, [&](int64_t pair_idx) {
+                    int row_lo = static_cast<int>(pair_idx);
+                    int row_hi = D - 1 - static_cast<int>(pair_idx);
+                    accum_row(row_lo);
+                    if (row_hi != row_lo) accum_row(row_hi);
+                }, 8);
+
+                for (int sample = 0; sample < blk; ++sample) {
+                    const float* src = &phi[static_cast<size_t>(sample) * D];
+                    float* dst = &B[static_cast<size_t>(targets[static_cast<size_t>(sample)]) * D];
+                    for (int dim = 0; dim < D; ++dim) dst[dim] += src[dim];
                 }
-            };
 
-            int pairs = (D + 1) / 2;
-            pool.parallel_for(0, pairs, [&](int64_t pair_idx) {
-                int row_lo = static_cast<int>(pair_idx);
-                int row_hi = D - 1 - static_cast<int>(pair_idx);
-                accum_row(row_lo);
-                if (row_hi != row_lo) accum_row(row_hi);
-            }, 8);
-
-            // 4. Accumulate B[target] += Phi[sample]
-            for (int sample = 0; sample < blk; ++sample) {
-                const float* src = &phi[static_cast<size_t>(sample) * D];
-                float* dst = &B[static_cast<size_t>(targets[static_cast<size_t>(sample)]) * D];
-                for (int dim = 0; dim < D; ++dim) dst[dim] += src[dim];
-            }
-
-            processed += blk;
-            if (processed >= next_log || processed == usable) {
-                printf("[ngrc]   %d/%d positions\n", processed, usable);
-                next_log = ((processed / 50000) + 1) * 50000;
+                processed += blk;
+                if (processed >= next_log || processed == usable) {
+                    printf("[ngrc]   %d/%d positions\n", processed, usable);
+                    next_log = ((processed / 50000) + 1) * 50000;
+                }
             }
         }
 
@@ -148,7 +162,6 @@ struct NGRCModel {
             }
             if (!ok) throw std::runtime_error("cholesky failed after jitter retries");
         }
-        // Free G before allocating Lt and W_out
         std::vector<float>().swap(G);
 
         printf("[ngrc] solving multi-RHS linear system (V=%d, D=%d)...\n", V, D);

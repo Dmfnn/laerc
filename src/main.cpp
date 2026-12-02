@@ -1,3 +1,4 @@
+#include "cuda_backend.hpp"
 #include "laerc.hpp"
 #include "ngrc.hpp"
 #include "thread_pool.hpp"
@@ -26,6 +27,7 @@ static void usage(const char* prog) {
     printf("  --svd-window N   окно для PPMI (default 5)\n");
     printf("  --svd-tokens N   токенов для SVD (0 = весь корпус)\n");
     printf("  --threads N      число CPU-потоков (default 0 = auto)\n");
+    printf("  --device MODE    auto | cpu | cuda (default auto)\n");
     printf("  --out PATH       куда сохранить (default model.bin)\n");
     printf("\nMode NGRC (ridge regression, Step 1):\n");
     printf("  --beta F         ridge-регуляризация (default 1.0)\n");
@@ -38,6 +40,7 @@ static void usage(const char* prog) {
     printf("  --clip F         gradient clipping (default 1.0, 0 = off)\n");
     printf("  --steps N        число Adam-обновлений (default 50000)\n");
     printf("  --batch N        размер мини-батча (default 8)\n");
+    printf("  --log-every N    периодичность логирования шагов (default 100)\n");
     printf("  --seed N         RNG seed (default 42)\n");
 }
 
@@ -114,6 +117,22 @@ static void run_chat_loop(const BPETokenizer& tok, int k, PredictFn&& predict_fn
     }
 }
 
+static bool resolve_use_cuda(const std::string& device_mode) {
+    if (device_mode == "cpu") return false;
+    if (device_mode == "auto") return cuda::is_available();
+    if (device_mode == "cuda") {
+        if (!cuda::is_available()) {
+#ifdef NGRC_USE_CUDA
+            throw std::runtime_error("requested --device cuda, but no CUDA GPU was detected");
+#else
+            throw std::runtime_error("requested --device cuda, but binary was built without CUDA (use 'make USE_CUDA=1')");
+#endif
+        }
+        return true;
+    }
+    throw std::runtime_error("unknown --device mode: " + device_mode + " (expected auto|cpu|cuda)");
+}
+
 static int run_main(int argc, char** argv) {
     if (argc < 3) {
         usage(argv[0]);
@@ -127,12 +146,14 @@ static int run_main(int argc, char** argv) {
         int bpe_bytes = 1 << 20;
         int max_tokens = 0;
         int threads = 0;
+        std::string device_mode = "auto";
         bool use_mlp = false;
         LAERCConfig laerc_cfg;
         NGRCConfig ngrc_cfg;
         std::string out_path = "model.bin";
         int steps = 50000;
         int batch = 8;
+        int log_every = 100;
         uint64_t seed = 42;
 
         for (int idx = 3; idx < argc; ++idx) {
@@ -149,6 +170,7 @@ static int run_main(int argc, char** argv) {
             else if (opt == "--svd-window") { ngrc_cfg.svd_window = laerc_cfg.svd_window = std::stoi(next()); }
             else if (opt == "--svd-tokens") { ngrc_cfg.svd_tokens = laerc_cfg.svd_tokens = std::stoi(next()); }
             else if (opt == "--threads")    threads = std::stoi(next());
+            else if (opt == "--device")     device_mode = next();
             else if (opt == "--beta")       ngrc_cfg.beta = std::stof(next());
             else if (opt == "--max-tokens") max_tokens = std::stoi(next());
             else if (opt == "--out")        out_path = next();
@@ -159,15 +181,20 @@ static int run_main(int argc, char** argv) {
             else if (opt == "--clip")       laerc_cfg.clip_norm = std::stof(next());
             else if (opt == "--steps")      steps = std::stoi(next());
             else if (opt == "--batch")      batch = std::stoi(next());
+            else if (opt == "--log-every")  log_every = std::stoi(next());
             else if (opt == "--seed")       seed = static_cast<uint64_t>(std::stoull(next()));
             else throw std::runtime_error("unknown option " + opt);
         }
 
         if (batch <= 0) throw std::runtime_error("--batch must be > 0");
         if (steps <= 0) throw std::runtime_error("--steps must be > 0");
+        if (log_every <= 0) throw std::runtime_error("--log-every must be > 0");
 
+        bool use_cuda = resolve_use_cuda(device_mode);
         ThreadPool pool(threads);
-        printf("[main] using %d CPU thread(s)\n", pool.num_threads());
+        printf("[main] backend: %s | CPU threads: %d\n",
+               use_cuda ? ("CUDA (" + cuda::device_summary() + ")").c_str() : "CPU",
+               pool.num_threads());
 
         std::string text = read_file(data_path);
         printf("[main] data: %zu bytes\n", text.size());
@@ -186,47 +213,81 @@ static int run_main(int argc, char** argv) {
             laerc_cfg.vocab_size = tok.vocab_size();
             LAERCModel model;
             model.cfg = laerc_cfg;
-            model.init_embed_svd(ids, laerc_cfg.svd_tokens, pool);
+            model.init_embed_svd(ids, laerc_cfg.svd_tokens, pool, use_cuda);
             RNG rng(seed);
             model.init_mlp(rng);
-            printf("[laerc] D_phi=%d, MLP hidden=%d, steps=%d, batch=%d, lr=%g, threads=%d\n",
-                   model.D_phi, laerc_cfg.mlp_hidden, steps, batch, laerc_cfg.lr, pool.num_threads());
+            printf("[laerc] D_phi=%d, MLP hidden=%d, steps=%d, batch=%d, lr=%g, backend=%s\n",
+                   model.D_phi, laerc_cfg.mlp_hidden, steps, batch, laerc_cfg.lr,
+                   use_cuda ? "CUDA" : "CPU");
 
             int total_tokens = static_cast<int>(ids.size());
             int start_pos = laerc_cfg.k - 1;
             int usable = (total_tokens - 1) - start_pos;
             if (usable <= 0) throw std::runtime_error("corpus too short for given k");
 
-            LAERCModel::BatchWorkspace workspace;
-            workspace.init(std::min(batch, pool.num_threads()),
-                           model.D_phi, laerc_cfg.mlp_hidden, laerc_cfg.vocab_size);
-
             std::vector<int> positions(static_cast<size_t>(batch));
             RNG sampler(seed + 7);
             double ema_loss = 0.0;
             auto t_train0 = std::chrono::steady_clock::now();
 
-            for (int step = 1; step <= steps; ++step) {
-                for (int b_idx = 0; b_idx < batch; ++b_idx) {
-                    positions[static_cast<size_t>(b_idx)] = start_pos + sampler.below(usable);
-                }
-                float loss = model.train_batch(ids, positions, workspace, pool);
-                ema_loss = (step == 1) ? static_cast<double>(loss)
-                                       : (0.98 * ema_loss + 0.02 * static_cast<double>(loss));
+            if (use_cuda) {
+                cuda::LaercGpuTrainer trainer(model, ids, batch);
+                int steps_since_log = 0;
 
-                if (step % 100 == 0 || step == 1 || step == steps) {
-                    double elapsed = std::chrono::duration<double>(
-                        std::chrono::steady_clock::now() - t_train0).count();
-                    double steps_per_sec = (elapsed > 0.0) ? (step / elapsed) : 0.0;
-                    printf("[laerc] step %6d  loss %.4f  ema %.4f  ppl %.2f  (%.1f steps/s)\n",
-                           step, loss, ema_loss, std::exp(ema_loss), steps_per_sec);
-                    fflush(stdout);
+                for (int step = 1; step <= steps; ++step) {
+                    for (int b_idx = 0; b_idx < batch; ++b_idx) {
+                        positions[static_cast<size_t>(b_idx)] = start_pos + sampler.below(usable);
+                    }
+                    trainer.train_step(positions.data(), batch);
+                    steps_since_log++;
+
+                    if (step % log_every == 0 || step == 1 || step == steps) {
+                        float avg_loss = trainer.fetch_and_reset_loss(steps_since_log);
+                        steps_since_log = 0;
+                        ema_loss = (step == 1) ? static_cast<double>(avg_loss)
+                                               : (0.9 * ema_loss + 0.1 * static_cast<double>(avg_loss));
+                        double elapsed = std::chrono::duration<double>(
+                            std::chrono::steady_clock::now() - t_train0).count();
+                        double steps_per_sec = (elapsed > 0.0) ? (step / elapsed) : 0.0;
+                        printf("[laerc-gpu] step %6d  loss %.4f  ema %.4f  ppl %.2f  (%.1f steps/s)\n",
+                               step, avg_loss, ema_loss, std::exp(ema_loss), steps_per_sec);
+                        fflush(stdout);
+                    }
+                    if (step % 5000 == 0 && step < steps) {
+                        trainer.download_weights(model);
+                        save_atomic(out_path, [&](FILE* f) { model.save(f, tok); });
+                        printf("[laerc-gpu] checkpoint saved -> %s\n", out_path.c_str());
+                    }
                 }
-                if (step % 5000 == 0 && step < steps) {
-                    save_atomic(out_path, [&](FILE* f) { model.save(f, tok); });
-                    printf("[laerc] checkpoint saved -> %s\n", out_path.c_str());
+                trainer.download_weights(model);
+            } else {
+                LAERCModel::BatchWorkspace workspace;
+                workspace.init(std::min(batch, pool.num_threads()),
+                               model.D_phi, laerc_cfg.mlp_hidden, laerc_cfg.vocab_size);
+
+                for (int step = 1; step <= steps; ++step) {
+                    for (int b_idx = 0; b_idx < batch; ++b_idx) {
+                        positions[static_cast<size_t>(b_idx)] = start_pos + sampler.below(usable);
+                    }
+                    float loss = model.train_batch(ids, positions, workspace, pool);
+                    ema_loss = (step == 1) ? static_cast<double>(loss)
+                                           : (0.98 * ema_loss + 0.02 * static_cast<double>(loss));
+
+                    if (step % log_every == 0 || step == 1 || step == steps) {
+                        double elapsed = std::chrono::duration<double>(
+                            std::chrono::steady_clock::now() - t_train0).count();
+                        double steps_per_sec = (elapsed > 0.0) ? (step / elapsed) : 0.0;
+                        printf("[laerc] step %6d  loss %.4f  ema %.4f  ppl %.2f  (%.1f steps/s)\n",
+                               step, loss, ema_loss, std::exp(ema_loss), steps_per_sec);
+                        fflush(stdout);
+                    }
+                    if (step % 5000 == 0 && step < steps) {
+                        save_atomic(out_path, [&](FILE* f) { model.save(f, tok); });
+                        printf("[laerc] checkpoint saved -> %s\n", out_path.c_str());
+                    }
                 }
             }
+
             save_atomic(out_path, [&](FILE* f) { model.save(f, tok); });
             printf("[main] saved %s\n", out_path.c_str());
             return 0;
@@ -234,8 +295,8 @@ static int run_main(int argc, char** argv) {
             ngrc_cfg.vocab_size = tok.vocab_size();
             NGRCModel model;
             model.cfg = ngrc_cfg;
-            model.init_embed_svd(ids, ngrc_cfg.svd_tokens, pool);
-            model.train_ridge_streaming(ids, max_tokens, pool);
+            model.init_embed_svd(ids, ngrc_cfg.svd_tokens, pool, use_cuda);
+            model.train_ridge_streaming(ids, max_tokens, pool, use_cuda);
 
             save_atomic(out_path, [&](FILE* f) { model.save(f, tok); });
             printf("[main] saved %s\n", out_path.c_str());

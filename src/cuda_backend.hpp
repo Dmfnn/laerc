@@ -1,0 +1,89 @@
+#pragma once
+#include <cstdint>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace ngrc {
+
+struct LAERCModel;
+
+namespace cuda {
+
+bool is_available();
+std::string device_summary();
+
+void truncated_svd_power_gpu(
+    const std::vector<float>& matrix, int rows, int cols,
+    int rank, int max_iter, float tol,
+    std::vector<float>& U, std::vector<float>& S, std::vector<float>& V);
+
+void ngrc_accumulate_gram_gpu(
+    const std::vector<float>& embed, int d_model, int k, int p,
+    int vocab_size, int D_phi,
+    const std::vector<int32_t>& ids, int start_pos, int end_pos,
+    std::vector<float>& G, std::vector<float>& B);
+
+class LaercGpuTrainer {
+public:
+    LaercGpuTrainer(const LAERCModel& model, const std::vector<int32_t>& ids, int max_batch);
+    ~LaercGpuTrainer();
+
+    LaercGpuTrainer(const LaercGpuTrainer&) = delete;
+    LaercGpuTrainer& operator=(const LaercGpuTrainer&) = delete;
+
+    void train_step(const int* host_positions, int batch_size);
+    float fetch_and_reset_loss(int steps_accumulated);
+    void download_weights(LAERCModel& model) const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+#ifndef NGRC_USE_CUDA
+
+inline bool is_available() { return false; }
+
+inline std::string device_summary() { return "CUDA disabled (CPU build)"; }
+
+inline void truncated_svd_power_gpu(
+    const std::vector<float>&, int, int, int, int, float,
+    std::vector<float>&, std::vector<float>&, std::vector<float>&)
+{
+    throw std::runtime_error("CUDA support is not compiled in (rebuild with make USE_CUDA=1)");
+}
+
+inline void ngrc_accumulate_gram_gpu(
+    const std::vector<float>&, int, int, int, int, int,
+    const std::vector<int32_t>&, int, int,
+    std::vector<float>&, std::vector<float>&)
+{
+    throw std::runtime_error("CUDA support is not compiled in (rebuild with make USE_CUDA=1)");
+}
+
+struct LaercGpuTrainer::Impl {};
+
+inline LaercGpuTrainer::LaercGpuTrainer(const LAERCModel&, const std::vector<int32_t>&, int) {
+    throw std::runtime_error("CUDA support is not compiled in (rebuild with make USE_CUDA=1)");
+}
+
+inline LaercGpuTrainer::~LaercGpuTrainer() = default;
+
+inline void LaercGpuTrainer::train_step(const int*, int) {
+    throw std::runtime_error("CUDA support is not compiled in");
+}
+
+inline float LaercGpuTrainer::fetch_and_reset_loss(int) {
+    throw std::runtime_error("CUDA support is not compiled in");
+}
+
+inline void LaercGpuTrainer::download_weights(LAERCModel&) const {
+    throw std::runtime_error("CUDA support is not compiled in");
+}
+
+#endif // !NGRC_USE_CUDA
+
+} // namespace cuda
+} // namespace ngrc

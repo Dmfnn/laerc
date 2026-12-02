@@ -86,9 +86,9 @@ struct LAERCModel {
         return ngrc_feature_dim(cfg.d_model, cfg.k, cfg.p);
     }
 
-    void init_embed_svd(const std::vector<int32_t>& ids, int max_tokens, ThreadPool& pool) {
+    void init_embed_svd(const std::vector<int32_t>& ids, int max_tokens, ThreadPool& pool, bool use_cuda = false) {
         embed = compute_ppmi_svd_embeddings(
-            ids, cfg.vocab_size, cfg.d_model, cfg.svd_window, max_tokens, "laerc", pool);
+            ids, cfg.vocab_size, cfg.d_model, cfg.svd_window, max_tokens, "laerc", pool, use_cuda);
     }
 
     void build_features(const int32_t* tokens, int pos, float* out) const {
