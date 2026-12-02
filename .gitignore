@@ -1,0 +1,5 @@
+data.txt
+*.bin
+*.tmp
+*.o
+ngrc
