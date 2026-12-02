@@ -6,7 +6,7 @@
 #include <vector>
 #include <iostream>
 #include <algorithm>
-#include <random>
+#include <cmath>
 
 using namespace ngrc;
 
@@ -30,7 +30,8 @@ static void usage(const char* prog) {
     printf("\nMode LAERC (MLP, Step 2, указывается флагом --mlp):\n");
     printf("  --mlp            включить LAERC вместо ridge\n");
     printf("  --mlp-hidden N   размер скрытого слоя (default 256)\n");
-    printf("  --lr F           learning rate (default 1e-3)\n");
+    printf("  --lr F           начальный learning rate (default 1e-3)\n");
+    printf("  --lr-min F       минимальный learning rate для cosine decay (default 1e-5)\n");
     printf("  --wd F           weight decay (default 1e-4)\n");
     printf("  --clip F         gradient clipping (default 1.0, 0 = off)\n");
     printf("  --steps N        число Adam-обновлений (default 50000)\n");
@@ -72,6 +73,7 @@ int main(int argc, char** argv) {
             else if (k == "--mlp")        use_mlp = true;
             else if (k == "--mlp-hidden") laerc_cfg.mlp_hidden = std::stoi(next());
             else if (k == "--lr")         laerc_cfg.lr = std::stof(next());
+            else if (k == "--lr-min")     laerc_cfg.lr_min = std::stof(next());
             else if (k == "--wd")         laerc_cfg.wd = std::stof(next());
             else if (k == "--clip")       laerc_cfg.clip_norm = std::stof(next());
             else if (k == "--steps")      steps = std::stoi(next());
@@ -95,13 +97,14 @@ int main(int argc, char** argv) {
 
         if (use_mlp) {
             laerc_cfg.vocab_size = tok.vocab_size();
+            laerc_cfg.total_steps = steps;   // важно для cosine decay
             LAERCModel model;
             model.cfg = laerc_cfg;
             model.init_embed_svd(ids, laerc_cfg.svd_tokens);
             RNG rng(seed);
             model.init_mlp(rng);
-            printf("[laerc] D_phi=%d, MLP hidden=%d, steps=%d, batch=%d, lr=%g\n",
-                   model.D_phi, laerc_cfg.mlp_hidden, steps, batch, laerc_cfg.lr);
+            printf("[laerc] D_phi=%d, MLP hidden=%d, steps=%d, batch=%d, lr=%g->%g\n",
+                   model.D_phi, laerc_cfg.mlp_hidden, steps, batch, laerc_cfg.lr, laerc_cfg.lr_min);
 
             int T = (int)ids.size();
             int usable = T - laerc_cfg.k - 1;
@@ -112,13 +115,25 @@ int main(int argc, char** argv) {
             std::vector<int> positions(batch);
             RNG sampler(seed + 7);
 
+            float loss_ema = 0.f;
             for (int step = 1; step <= steps; ++step) {
                 for (int b = 0; b < batch; ++b)
                     positions[b] = laerc_cfg.k + sampler.below(usable);
                 float loss = model.train_batch(ids, positions, gW1, gb1, gW2, gb2);
+
+                // EMA smoothing: alpha = 0.05 (медленное, но стабильное сглаживание)
+                if (step == 1) loss_ema = loss;
+                else loss_ema = 0.95f * loss_ema + 0.05f * loss;
+
                 if (step % 100 == 0 || step == 1) {
-                    printf("[laerc] step %6d  loss %.4f  ppl %.2f\n",
-                           step, loss, std::exp(loss));
+                    float cur_lr = laerc_cfg.lr;
+                    if (laerc_cfg.total_steps > 0) {
+                        float p = (float)step / (float)laerc_cfg.total_steps;
+                        if (p > 1.f) p = 1.f;
+                        cur_lr = laerc_cfg.lr_min + 0.5f * (laerc_cfg.lr - laerc_cfg.lr_min) * (1.f + std::cos(3.14159265f * p));
+                    }
+                    printf("[laerc] step %6d  loss %.4f (ema %.4f)  ppl %.2f  lr %.1e\n",
+                           step, loss, loss_ema, std::exp(loss_ema), cur_lr);
                 }
                 if (step % 5000 == 0) {
                     fseek(f, 0, SEEK_SET);

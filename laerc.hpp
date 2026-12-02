@@ -19,6 +19,8 @@ struct LAERCConfig {
     int   svd_tokens   = 200000;
     int   mlp_hidden   = 256;
     float lr           = 1e-3f;
+    float lr_min       = 1e-5f;   // ← ДОБАВИТЬ: минимальный LR в конце
+    int   total_steps  = 0;       // ← ДОБАВИТЬ: для cosine decay
     float wd           = 1e-4f;
     float clip_norm    = 1.0f;
     float beta1        = 0.9f;
@@ -206,9 +208,9 @@ struct LAERCModel {
 
     // ---------- Adam update ----------
     void adam_update(std::vector<float>& p, const std::vector<float>& g,
-                     std::vector<float>& m, std::vector<float>& v, int64_t t)
+                 std::vector<float>& m, std::vector<float>& v, int64_t t, float current_lr)
     {
-        float b1 = cfg.beta1, b2 = cfg.beta2, eps = cfg.eps, lr = cfg.lr, wd = cfg.wd;
+        float b1 = cfg.beta1, b2 = cfg.beta2, eps = cfg.eps, wd = cfg.wd;
         float bc1 = 1.f - std::pow(b1, (float)t);
         float bc2 = 1.f - std::pow(b2, (float)t);
         for (size_t i = 0; i < p.size(); ++i) {
@@ -217,7 +219,7 @@ struct LAERCModel {
             v[i] = b2 * v[i] + (1.f - b2) * gi * gi;
             float mh = m[i] / bc1;
             float vh = v[i] / bc2;
-            p[i] -= lr * (mh / (std::sqrt(vh) + eps) + wd * p[i]);
+            p[i] -= current_lr * (mh / (std::sqrt(vh) + eps) + wd * p[i]);
         }
     }
 
@@ -278,10 +280,16 @@ struct LAERCModel {
         }
 
         t_adam++;
-        adam_update(W1, gW1, mW1, vW1, t_adam);
-        adam_update(b1, gb1, mb1, vb1, t_adam);
-        adam_update(W2, gW2, mW2, vW2, t_adam);
-        adam_update(b2, gb2, mb2, vb2, t_adam);
+        float current_lr = cfg.lr;
+        if (cfg.total_steps > 0) {
+            float p = (float)t_adam / (float)cfg.total_steps;
+            if (p > 1.f) p = 1.f;
+            current_lr = cfg.lr_min + 0.5f * (cfg.lr - cfg.lr_min) * (1.f + std::cos(3.14159265f * p));
+        }
+        adam_update(W1, gW1, mW1, vW1, t_adam, current_lr);
+        adam_update(b1, gb1, mb1, vb1, t_adam, current_lr);
+        adam_update(W2, gW2, mW2, vW2, t_adam, current_lr);
+        adam_update(b2, gb2, mb2, vb2, t_adam, current_lr);
 
         return loss_sum / (float)B;
     }
