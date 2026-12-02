@@ -1,28 +1,31 @@
-#include "ngrc.hpp"
 #include "laerc.hpp"
+#include "ngrc.hpp"
+#include "thread_pool.hpp"
+#include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <iostream>
+#include <stdexcept>
 #include <string>
 #include <vector>
-#include <iostream>
-#include <algorithm>
-#include <random>
 
 using namespace ngrc;
 
 static void usage(const char* prog) {
     printf("Usage:\n");
     printf("  %s train <data.txt> [options]\n", prog);
-    printf("  %s chat  <model.bin>\n", prog);
+    printf("  %s chat  <model.bin> [--threads N]\n", prog);
     printf("  %s info  <model.bin>\n", prog);
     printf("\nCommon options:\n");
     printf("  --bpe-size N     размер BPE-словаря (default 2000)\n");
     printf("  --bpe-bytes N    сколько байт для BPE (default 1048576)\n");
     printf("  --k N            глубина памяти (default 4)\n");
-    printf("  --p N            1 = без квадратов, 2 = с квадратами (default 1)\n");
-    printf("  --d N            размерность эмбеддинга (default 32)\n");
+    printf("  --p N            1 = без квадратов, 2 = с квадратами (default 1 for LAERC, 2 for NGRC)\n");
+    printf("  --d N            размерность эмбеддинга (default 32 for LAERC, 128 for NGRC)\n");
     printf("  --svd-window N   окно для PPMI (default 5)\n");
     printf("  --svd-tokens N   токенов для SVD (0 = весь корпус)\n");
+    printf("  --threads N      число CPU-потоков (default 0 = auto)\n");
     printf("  --out PATH       куда сохранить (default model.bin)\n");
     printf("\nMode NGRC (ridge regression, Step 1):\n");
     printf("  --beta F         ridge-регуляризация (default 1.0)\n");
@@ -38,47 +41,133 @@ static void usage(const char* prog) {
     printf("  --seed N         RNG seed (default 42)\n");
 }
 
-int main(int argc, char** argv) {
-    if (argc < 3) { usage(argv[0]); return 1; }
+template <typename SaveFn>
+static void save_atomic(const std::string& out_path, SaveFn&& save_fn) {
+    std::string tmp_path = out_path + ".tmp";
+    {
+        FileGuard guard(fopen(tmp_path.c_str(), "wb"));
+        if (!guard) throw std::runtime_error("cannot open " + tmp_path + " for writing");
+        save_fn(guard.get());
+        if (fflush(guard.get()) != 0) throw std::runtime_error("fflush failed on " + tmp_path);
+    }
+    if (std::rename(tmp_path.c_str(), out_path.c_str()) != 0) {
+        std::remove(tmp_path.c_str());
+        throw std::runtime_error("cannot rename " + tmp_path + " to " + out_path);
+    }
+}
+
+template <typename PredictFn>
+static void run_chat_loop(const BPETokenizer& tok, int k, PredictFn&& predict_fn) {
+    RNG rng(12345);
+    std::string line;
+    float temp = 0.8f;
+    int gen_len = 80;
+    std::vector<int32_t> history;
+
+    printf("[chat] commands: /temp=X /len=N /reset /quit\n");
+    while (true) {
+        printf("> ");
+        fflush(stdout);
+        if (!std::getline(std::cin, line)) break;
+        if (line.empty() || line == "/quit") break;
+        if (line == "/reset") {
+            history.clear();
+            printf("[chat] context reset\n");
+            continue;
+        }
+        if (line.rfind("/temp=", 0) == 0) {
+            temp = std::stof(line.substr(6));
+            printf("[chat] temp=%g\n", temp);
+            continue;
+        }
+        if (line.rfind("/len=", 0) == 0) {
+            gen_len = std::max(1, std::stoi(line.substr(5)));
+            printf("[chat] len=%d\n", gen_len);
+            continue;
+        }
+
+        auto prompt_ids = tok.encode(line);
+        history.insert(history.end(), prompt_ids.begin(), prompt_ids.end());
+
+        std::vector<int32_t> ctx(static_cast<size_t>(k), 0);
+        size_t hist_len = history.size();
+        size_t copy_len = std::min(hist_len, static_cast<size_t>(k));
+        for (size_t idx = 0; idx < copy_len; ++idx) {
+            ctx[static_cast<size_t>(k) - copy_len + idx] = history[hist_len - copy_len + idx];
+        }
+
+        std::vector<int32_t> out;
+        out.reserve(static_cast<size_t>(gen_len));
+        for (int step = 0; step < gen_len; ++step) {
+            int nxt = predict_fn(ctx.data(), temp, &rng);
+            out.push_back(nxt);
+            history.push_back(nxt);
+            for (int idx = 0; idx + 1 < k; ++idx) {
+                ctx[static_cast<size_t>(idx)] = ctx[static_cast<size_t>(idx + 1)];
+            }
+            ctx[static_cast<size_t>(k - 1)] = nxt;
+        }
+        if (history.size() > static_cast<size_t>(k * 4)) {
+            history.erase(history.begin(), history.end() - k);
+        }
+        printf("%s\n", tok.decode_seq(out).c_str());
+    }
+}
+
+static int run_main(int argc, char** argv) {
+    if (argc < 3) {
+        usage(argv[0]);
+        return 1;
+    }
     std::string mode = argv[1];
 
     if (mode == "train") {
         std::string data_path = argv[2];
-        int bpe_size = 2000, bpe_bytes = 1 << 20;
+        int bpe_size = 2000;
+        int bpe_bytes = 1 << 20;
         int max_tokens = 0;
+        int threads = 0;
         bool use_mlp = false;
         LAERCConfig laerc_cfg;
         NGRCConfig ngrc_cfg;
         std::string out_path = "model.bin";
-        int steps = 50000, batch = 8;
+        int steps = 50000;
+        int batch = 8;
         uint64_t seed = 42;
 
-        for (int i = 3; i < argc; ++i) {
-            std::string k = argv[i];
+        for (int idx = 3; idx < argc; ++idx) {
+            std::string opt = argv[idx];
             auto next = [&]() -> std::string {
-                if (i + 1 >= argc) { fprintf(stderr, "missing value for %s\n", k.c_str()); exit(1); }
-                return argv[++i];
+                if (idx + 1 >= argc) throw std::runtime_error("missing value for " + opt);
+                return argv[++idx];
             };
-            if      (k == "--bpe-size")   bpe_size  = std::stoi(next());
-            else if (k == "--bpe-bytes")  bpe_bytes = std::stoi(next());
-            else if (k == "--k")          { ngrc_cfg.k = laerc_cfg.k = std::stoi(next()); }
-            else if (k == "--p")          { ngrc_cfg.p = laerc_cfg.p = std::stoi(next()); }
-            else if (k == "--d")          { ngrc_cfg.d_model = laerc_cfg.d_model = std::stoi(next()); }
-            else if (k == "--svd-window") { ngrc_cfg.svd_window = laerc_cfg.svd_window = std::stoi(next()); }
-            else if (k == "--svd-tokens") { ngrc_cfg.svd_tokens = laerc_cfg.svd_tokens = std::stoi(next()); }
-            else if (k == "--beta")       ngrc_cfg.beta = std::stof(next());
-            else if (k == "--max-tokens") max_tokens = std::stoi(next());
-            else if (k == "--out")        out_path = next();
-            else if (k == "--mlp")        use_mlp = true;
-            else if (k == "--mlp-hidden") laerc_cfg.mlp_hidden = std::stoi(next());
-            else if (k == "--lr")         laerc_cfg.lr = std::stof(next());
-            else if (k == "--wd")         laerc_cfg.wd = std::stof(next());
-            else if (k == "--clip")       laerc_cfg.clip_norm = std::stof(next());
-            else if (k == "--steps")      steps = std::stoi(next());
-            else if (k == "--batch")      batch = std::stoi(next());
-            else if (k == "--seed")       seed = (uint64_t)std::stoull(next());
-            else { fprintf(stderr, "unknown option %s\n", k.c_str()); return 1; }
+            if      (opt == "--bpe-size")   bpe_size  = std::stoi(next());
+            else if (opt == "--bpe-bytes")  bpe_bytes = std::stoi(next());
+            else if (opt == "--k")          { ngrc_cfg.k = laerc_cfg.k = std::stoi(next()); }
+            else if (opt == "--p")          { ngrc_cfg.p = laerc_cfg.p = std::stoi(next()); }
+            else if (opt == "--d")          { ngrc_cfg.d_model = laerc_cfg.d_model = std::stoi(next()); }
+            else if (opt == "--svd-window") { ngrc_cfg.svd_window = laerc_cfg.svd_window = std::stoi(next()); }
+            else if (opt == "--svd-tokens") { ngrc_cfg.svd_tokens = laerc_cfg.svd_tokens = std::stoi(next()); }
+            else if (opt == "--threads")    threads = std::stoi(next());
+            else if (opt == "--beta")       ngrc_cfg.beta = std::stof(next());
+            else if (opt == "--max-tokens") max_tokens = std::stoi(next());
+            else if (opt == "--out")        out_path = next();
+            else if (opt == "--mlp")        use_mlp = true;
+            else if (opt == "--mlp-hidden") laerc_cfg.mlp_hidden = std::stoi(next());
+            else if (opt == "--lr")         laerc_cfg.lr = std::stof(next());
+            else if (opt == "--wd")         laerc_cfg.wd = std::stof(next());
+            else if (opt == "--clip")       laerc_cfg.clip_norm = std::stof(next());
+            else if (opt == "--steps")      steps = std::stoi(next());
+            else if (opt == "--batch")      batch = std::stoi(next());
+            else if (opt == "--seed")       seed = static_cast<uint64_t>(std::stoull(next()));
+            else throw std::runtime_error("unknown option " + opt);
         }
+
+        if (batch <= 0) throw std::runtime_error("--batch must be > 0");
+        if (steps <= 0) throw std::runtime_error("--steps must be > 0");
+
+        ThreadPool pool(threads);
+        printf("[main] using %d CPU thread(s)\n", pool.num_threads());
 
         std::string text = read_file(data_path);
         printf("[main] data: %zu bytes\n", text.size());
@@ -87,173 +176,166 @@ int main(int argc, char** argv) {
         tok.train(text, std::max(257, bpe_size), bpe_bytes);
 
         printf("[main] encoding corpus...\n");
+        auto t_enc0 = std::chrono::steady_clock::now();
         auto ids = tok.encode(text);
-        printf("[main] encoded: %zu tokens\n", ids.size());
-
-        FILE* f = fopen(out_path.c_str(), "wb");
-        if (!f) { fprintf(stderr, "cannot save\n"); return 1; }
+        double enc_sec = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - t_enc0).count();
+        printf("[main] encoded: %zu tokens (%.2fs)\n", ids.size(), enc_sec);
 
         if (use_mlp) {
             laerc_cfg.vocab_size = tok.vocab_size();
             LAERCModel model;
             model.cfg = laerc_cfg;
-            model.init_embed_svd(ids, laerc_cfg.svd_tokens);
+            model.init_embed_svd(ids, laerc_cfg.svd_tokens, pool);
             RNG rng(seed);
             model.init_mlp(rng);
-            printf("[laerc] D_phi=%d, MLP hidden=%d, steps=%d, batch=%d, lr=%g\n",
-                   model.D_phi, laerc_cfg.mlp_hidden, steps, batch, laerc_cfg.lr);
+            printf("[laerc] D_phi=%d, MLP hidden=%d, steps=%d, batch=%d, lr=%g, threads=%d\n",
+                   model.D_phi, laerc_cfg.mlp_hidden, steps, batch, laerc_cfg.lr, pool.num_threads());
 
-            int T = (int)ids.size();
-            int usable = T - laerc_cfg.k - 1;
-            if (usable <= 0) { fprintf(stderr, "corpus too short\n"); return 1; }
+            int total_tokens = static_cast<int>(ids.size());
+            int start_pos = laerc_cfg.k - 1;
+            int usable = (total_tokens - 1) - start_pos;
+            if (usable <= 0) throw std::runtime_error("corpus too short for given k");
 
-            std::vector<float> gW1(model.W1.size()), gb1(model.b1.size());
-            std::vector<float> gW2(model.W2.size()), gb2(model.b2.size());
-            std::vector<int> positions(batch);
+            LAERCModel::BatchWorkspace workspace;
+            workspace.init(std::min(batch, pool.num_threads()),
+                           model.D_phi, laerc_cfg.mlp_hidden, laerc_cfg.vocab_size);
+
+            std::vector<int> positions(static_cast<size_t>(batch));
             RNG sampler(seed + 7);
+            double ema_loss = 0.0;
+            auto t_train0 = std::chrono::steady_clock::now();
 
             for (int step = 1; step <= steps; ++step) {
-                for (int b = 0; b < batch; ++b)
-                    positions[b] = laerc_cfg.k + sampler.below(usable);
-                float loss = model.train_batch(ids, positions, gW1, gb1, gW2, gb2);
-                if (step % 100 == 0 || step == 1) {
-                    printf("[laerc] step %6d  loss %.4f  ppl %.2f\n",
-                           step, loss, std::exp(loss));
+                for (int b_idx = 0; b_idx < batch; ++b_idx) {
+                    positions[static_cast<size_t>(b_idx)] = start_pos + sampler.below(usable);
                 }
-                if (step % 5000 == 0) {
-                    fseek(f, 0, SEEK_SET);
-                    model.save(f, tok);
-                    printf("[laerc] checkpoint saved\n");
+                float loss = model.train_batch(ids, positions, workspace, pool);
+                ema_loss = (step == 1) ? static_cast<double>(loss)
+                                       : (0.98 * ema_loss + 0.02 * static_cast<double>(loss));
+
+                if (step % 100 == 0 || step == 1 || step == steps) {
+                    double elapsed = std::chrono::duration<double>(
+                        std::chrono::steady_clock::now() - t_train0).count();
+                    double steps_per_sec = (elapsed > 0.0) ? (step / elapsed) : 0.0;
+                    printf("[laerc] step %6d  loss %.4f  ema %.4f  ppl %.2f  (%.1f steps/s)\n",
+                           step, loss, ema_loss, std::exp(ema_loss), steps_per_sec);
+                    fflush(stdout);
+                }
+                if (step % 5000 == 0 && step < steps) {
+                    save_atomic(out_path, [&](FILE* f) { model.save(f, tok); });
+                    printf("[laerc] checkpoint saved -> %s\n", out_path.c_str());
                 }
             }
-            fseek(f, 0, SEEK_SET);
-            model.save(f, tok);
-            fclose(f);
+            save_atomic(out_path, [&](FILE* f) { model.save(f, tok); });
             printf("[main] saved %s\n", out_path.c_str());
             return 0;
-        }
-        else {
+        } else {
             ngrc_cfg.vocab_size = tok.vocab_size();
             NGRCModel model;
             model.cfg = ngrc_cfg;
-            model.init_embed_svd(ids, ngrc_cfg.svd_tokens);
-            model.train_ridge_streaming(ids, max_tokens);
+            model.init_embed_svd(ids, ngrc_cfg.svd_tokens, pool);
+            model.train_ridge_streaming(ids, max_tokens, pool);
 
-            const char magic[4] = {'N','G','R','2'};
-            fwrite(magic, 1, 4, f);
-            fwrite(&ngrc_cfg, sizeof(NGRCConfig), 1, f);
-            int D_phi = model.D_phi;
-            fwrite(&D_phi, sizeof(int), 1, f);
-            fwrite(model.embed.data(), sizeof(float), model.embed.size(), f);
-            fwrite(model.W_out.data(), sizeof(float), model.W_out.size(), f);
-            tok.save(f);
-            fclose(f);
+            save_atomic(out_path, [&](FILE* f) { model.save(f, tok); });
             printf("[main] saved %s\n", out_path.c_str());
             return 0;
         }
-    }
-    else if (mode == "chat") {
-        FILE* f = fopen(argv[2], "rb");
-        if (!f) { fprintf(stderr, "cannot open %s\n", argv[2]); return 1; }
-        char magic[4]; fread(magic, 1, 4, f);
-        fseek(f, 0, SEEK_SET);
+    } else if (mode == "chat") {
+        std::string model_path = argv[2];
+        int threads = 0;
+        for (int idx = 3; idx < argc; ++idx) {
+            std::string opt = argv[idx];
+            if (opt == "--threads" && idx + 1 < argc) {
+                threads = std::stoi(argv[++idx]);
+            } else {
+                throw std::runtime_error("unknown option " + opt);
+            }
+        }
 
-        bool is_laerc = (memcmp(magic, "LAE1", 4) == 0);
-        printf("[chat] format: %s\n", is_laerc ? "LAERC (MLP)" : "NGRC (ridge)");
+        ThreadPool pool(threads);
+        FileGuard guard(fopen(model_path.c_str(), "rb"));
+        if (!guard) throw std::runtime_error("cannot open " + model_path);
+
+        char magic[4] = {};
+        read_exact(guard.get(), magic, 4);
+        if (fseek(guard.get(), 0, SEEK_SET) != 0) throw std::runtime_error("fseek failed");
 
         BPETokenizer tok;
-        RNG rng(12345);
-        std::string line;
-        float temp = 0.8f;
-        int gen_len = 80;
-
-        if (is_laerc) {
+        if (memcmp(magic, "LAE2", 4) == 0) {
             LAERCModel model;
-            LAERCModel::load(f, model, tok);
-            fclose(f);
-            printf("[chat] vocab=%d k=%d D_phi=%d hidden=%d\n",
-                   model.cfg.vocab_size, model.cfg.k, model.D_phi, model.cfg.mlp_hidden);
-
-            printf("[chat] commands: /temp=X /len=N /quit\n");
-            while (true) {
-                printf("> "); fflush(stdout);
-                if (!std::getline(std::cin, line)) break;
-                if (line.empty() || line == "/quit") break;
-                if (line.rfind("/temp=", 0) == 0) { temp = std::stof(line.substr(6)); printf("[chat] temp=%g\n", temp); continue; }
-                if (line.rfind("/len=", 0) == 0)  { gen_len = std::stoi(line.substr(5)); printf("[chat] len=%d\n", gen_len); continue; }
-
-                auto prompt_ids = tok.encode(line);
-                if ((int)prompt_ids.size() < model.cfg.k)
-                    while ((int)prompt_ids.size() < model.cfg.k) prompt_ids.insert(prompt_ids.begin(), 0);
-                std::vector<int32_t> ctx(model.cfg.k);
-                for (int i = 0; i < model.cfg.k; ++i)
-                    ctx[i] = prompt_ids[prompt_ids.size() - model.cfg.k + i];
-
-                std::vector<int32_t> out;
-                for (int g = 0; g < gen_len; ++g) {
-                    int nxt = model.predict_next(ctx.data(), temp, &rng);
-                    out.push_back(nxt);
-                    for (int i = 0; i < model.cfg.k - 1; ++i) ctx[i] = ctx[i + 1];
-                    ctx[model.cfg.k - 1] = nxt;
-                }
-                printf("%s\n", tok.decode_seq(out).c_str());
-            }
+            LAERCModel::load(guard.get(), model, tok);
+            guard.close();
+            printf("[chat] format: LAERC (LAE2), vocab=%d d=%d k=%d D_phi=%d hidden=%d threads=%d\n",
+                   model.cfg.vocab_size, model.cfg.d_model, model.cfg.k,
+                   model.D_phi, model.cfg.mlp_hidden, pool.num_threads());
+            run_chat_loop(tok, model.cfg.k, [&](const int32_t* ctx, float temp, RNG* rng) {
+                return model.predict_next(ctx, temp, rng, &pool);
+            });
             return 0;
-        } else {
-            if (memcmp(magic, "NGR2", 4) != 0) { fprintf(stderr, "bad format\n"); return 1; }
-            NGRCConfig cfg; fread(&cfg, sizeof(NGRCConfig), 1, f);
-            int D_phi; fread(&D_phi, sizeof(int), 1, f);
+        } else if (memcmp(magic, "NGR3", 4) == 0) {
             NGRCModel model;
-            model.cfg = cfg;
-            model.D_phi = D_phi;
-            model.embed.resize((size_t)cfg.vocab_size * cfg.d_model);
-            model.W_out.resize((size_t)cfg.vocab_size * D_phi);
-            fread(model.embed.data(), sizeof(float), model.embed.size(), f);
-            fread(model.W_out.data(), sizeof(float), model.W_out.size(), f);
-            tok.load(f);
-            fclose(f);
-            printf("[chat] vocab=%d k=%d D_phi=%d\n", cfg.vocab_size, cfg.k, D_phi);
-
-            printf("[chat] commands: /temp=X /len=N /quit\n");
-            while (true) {
-                printf("> "); fflush(stdout);
-                if (!std::getline(std::cin, line)) break;
-                if (line.empty() || line == "/quit") break;
-                if (line.rfind("/temp=", 0) == 0) { temp = std::stof(line.substr(6)); printf("[chat] temp=%g\n", temp); continue; }
-                if (line.rfind("/len=", 0) == 0)  { gen_len = std::stoi(line.substr(5)); printf("[chat] len=%d\n", gen_len); continue; }
-                auto prompt_ids = tok.encode(line);
-                if ((int)prompt_ids.size() < cfg.k)
-                    while ((int)prompt_ids.size() < cfg.k) prompt_ids.insert(prompt_ids.begin(), 0);
-                std::vector<int32_t> ctx(cfg.k);
-                for (int i = 0; i < cfg.k; ++i) ctx[i] = prompt_ids[prompt_ids.size() - cfg.k + i];
-                std::vector<int32_t> out;
-                for (int g = 0; g < gen_len; ++g) {
-                    int nxt = model.predict_next(ctx.data(), temp, &rng);
-                    out.push_back(nxt);
-                    for (int i = 0; i < cfg.k - 1; ++i) ctx[i] = ctx[i + 1];
-                    ctx[cfg.k - 1] = nxt;
-                }
-                printf("%s\n", tok.decode_seq(out).c_str());
-            }
+            NGRCModel::load(guard.get(), model, tok);
+            guard.close();
+            printf("[chat] format: NGRC (NGR3), vocab=%d d=%d k=%d D_phi=%d threads=%d\n",
+                   model.cfg.vocab_size, model.cfg.d_model, model.cfg.k,
+                   model.D_phi, pool.num_threads());
+            run_chat_loop(tok, model.cfg.k, [&](const int32_t* ctx, float temp, RNG* rng) {
+                return model.predict_next(ctx, temp, rng, &pool);
+            });
             return 0;
+        } else if (memcmp(magic, "LAE1", 4) == 0 || memcmp(magic, "NGR2", 4) == 0) {
+            throw std::runtime_error("legacy model format detected; please retrain with fixed engine");
+        } else {
+            throw std::runtime_error("unknown model file format");
         }
-    }
-    else if (mode == "info") {
-        FILE* f = fopen(argv[2], "rb");
-        if (!f) { fprintf(stderr, "cannot open\n"); return 1; }
-        char magic[4]; fread(magic, 1, 4, f);
-        fseek(f, 0, SEEK_END);
-        long sz = ftell(f);
-        fclose(f);
-        if (memcmp(magic, "LAE1", 4) == 0)
-            printf("format: LAERC (MLP), size: %.2f MB\n", sz / 1024.0 / 1024.0);
-        else if (memcmp(magic, "NGR2", 4) == 0)
-            printf("format: NGRC (ridge), size: %.2f MB\n", sz / 1024.0 / 1024.0);
-        else
-            printf("unknown format\n");
+    } else if (mode == "info") {
+        std::string model_path = argv[2];
+        FileGuard guard(fopen(model_path.c_str(), "rb"));
+        if (!guard) throw std::runtime_error("cannot open " + model_path);
+
+        char magic[4] = {};
+        read_exact(guard.get(), magic, 4);
+        if (fseek(guard.get(), 0, SEEK_END) != 0) throw std::runtime_error("fseek failed");
+        long sz = ftell(guard.get());
+        if (fseek(guard.get(), 0, SEEK_SET) != 0) throw std::runtime_error("fseek failed");
+
+        double mb = static_cast<double>(sz) / (1024.0 * 1024.0);
+        if (memcmp(magic, "LAE2", 4) == 0) {
+            LAERCModel model;
+            BPETokenizer tok;
+            LAERCModel::load(guard.get(), model, tok);
+            printf("format: LAERC (LAE2), size: %.2f MB\n", mb);
+            printf("vocab=%d d_model=%d k=%d p=%d D_phi=%d mlp_hidden=%d\n",
+                   model.cfg.vocab_size, model.cfg.d_model, model.cfg.k, model.cfg.p,
+                   model.D_phi, model.cfg.mlp_hidden);
+        } else if (memcmp(magic, "NGR3", 4) == 0) {
+            NGRCModel model;
+            BPETokenizer tok;
+            NGRCModel::load(guard.get(), model, tok);
+            printf("format: NGRC (NGR3), size: %.2f MB\n", mb);
+            printf("vocab=%d d_model=%d k=%d p=%d D_phi=%d beta=%g\n",
+                   model.cfg.vocab_size, model.cfg.d_model, model.cfg.k, model.cfg.p,
+                   model.D_phi, model.cfg.beta);
+        } else if (memcmp(magic, "LAE1", 4) == 0) {
+            printf("format: LAERC legacy (LAE1), size: %.2f MB\n", mb);
+        } else if (memcmp(magic, "NGR2", 4) == 0) {
+            printf("format: NGRC legacy (NGR2), size: %.2f MB\n", mb);
+        } else {
+            printf("unknown format, size: %.2f MB\n", mb);
+        }
         return 0;
     }
 
     usage(argv[0]);
     return 1;
+}
+
+int main(int argc, char** argv) {
+    try {
+        return run_main(argc, argv);
+    } catch (const std::exception& ex) {
+        fprintf(stderr, "[error] %s\n", ex.what());
+        return 1;
+    }
 }
