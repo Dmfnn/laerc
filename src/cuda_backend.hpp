@@ -8,6 +8,7 @@
 namespace ngrc {
 
 struct LAERCModel;
+struct LAERCv2Model;
 
 namespace cuda {
 
@@ -37,6 +38,29 @@ public:
     float eval_loss(const std::vector<int>& val_positions);
     float fetch_and_reset_loss(int steps_accumulated);
     void download_weights(LAERCModel& model) const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+class LaercV2GpuTrainer {
+public:
+    LaercV2GpuTrainer(
+        const LAERCv2Model& model,
+        const std::vector<int32_t>& ids,
+        int train_start, int train_end,
+        int batch_size, uint64_t seed);
+    ~LaercV2GpuTrainer();
+
+    LaercV2GpuTrainer(const LaercV2GpuTrainer&) = delete;
+    LaercV2GpuTrainer& operator=(const LaercV2GpuTrainer&) = delete;
+
+    void prime_reservoirs(int prime_steps);
+    void train_step(float lr);
+    float eval_streaming_loss(int val_start, int val_end, int num_streams, int prime_steps, int eval_steps);
+    float fetch_and_reset_loss(int steps_accumulated);
+    void download_weights(LAERCv2Model& model) const;
 
 private:
     struct Impl;
@@ -85,6 +109,36 @@ inline float LaercGpuTrainer::fetch_and_reset_loss(int) {
 }
 
 inline void LaercGpuTrainer::download_weights(LAERCModel&) const {
+    throw std::runtime_error("CUDA support is not compiled in");
+}
+
+struct LaercV2GpuTrainer::Impl {};
+
+inline LaercV2GpuTrainer::LaercV2GpuTrainer(
+    const LAERCv2Model&, const std::vector<int32_t>&, int, int, int, uint64_t)
+{
+    throw std::runtime_error("CUDA support is not compiled in (rebuild with make USE_CUDA=1)");
+}
+
+inline LaercV2GpuTrainer::~LaercV2GpuTrainer() = default;
+
+inline void LaercV2GpuTrainer::prime_reservoirs(int) {
+    throw std::runtime_error("CUDA support is not compiled in");
+}
+
+inline void LaercV2GpuTrainer::train_step(float) {
+    throw std::runtime_error("CUDA support is not compiled in");
+}
+
+inline float LaercV2GpuTrainer::eval_streaming_loss(int, int, int, int, int) {
+    throw std::runtime_error("CUDA support is not compiled in");
+}
+
+inline float LaercV2GpuTrainer::fetch_and_reset_loss(int) {
+    throw std::runtime_error("CUDA support is not compiled in");
+}
+
+inline void LaercV2GpuTrainer::download_weights(LAERCv2Model&) const {
     throw std::runtime_error("CUDA support is not compiled in");
 }
 

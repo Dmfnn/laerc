@@ -1,6 +1,7 @@
 #include "cuda_backend.hpp"
 #include "common.hpp"
 #include "laerc.hpp"
+#include "laerc_v2.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
@@ -50,6 +51,22 @@ struct DeviceBuffer {
 
     DeviceBuffer(const DeviceBuffer&) = delete;
     DeviceBuffer& operator=(const DeviceBuffer&) = delete;
+
+    DeviceBuffer(DeviceBuffer&& other) noexcept : ptr(other.ptr), count(other.count) {
+        other.ptr = nullptr;
+        other.count = 0;
+    }
+
+    DeviceBuffer& operator=(DeviceBuffer&& other) noexcept {
+        if (this != &other) {
+            release();
+            ptr = other.ptr;
+            count = other.count;
+            other.ptr = nullptr;
+            other.count = 0;
+        }
+        return *this;
+    }
 
     void allocate(size_t n) {
         release();
@@ -362,6 +379,398 @@ __global__ void adamw_update_kernel(
     float m_hat = m_val * inv_bc1;
     float v_hat = v_val * inv_bc2;
     param[idx] -= lr * (m_hat / (sqrtf(v_hat) + eps) + wd * param[idx]);
+}
+
+
+// -------------------- LAERC v2 (LAE3) Kernels --------------------
+
+__global__ void v2_reservoir_step_kernel(
+    const int32_t* __restrict__ ids,
+    const float* __restrict__ embed,
+    const float* __restrict__ P_k,
+    const float* __restrict__ P_v,
+    const float* __restrict__ alphas,
+    int d_embed, int local_k, int num_scales, int delta_dim, int D_res,
+    float delta_gamma, float delta_eta,
+    int start_limit, int end_limit, int num_streams,
+    int* __restrict__ cursors,
+    int32_t* __restrict__ local_toks,
+    float* __restrict__ local_emb,
+    float* __restrict__ scales,
+    float* __restrict__ prev_ctx,
+    float* __restrict__ delta_S,
+    float* __restrict__ out_r_all,
+    int32_t* __restrict__ out_targets)
+{
+    extern __shared__ float dyn_smem[];
+    float* smem_red = dyn_smem;
+    float* tmp_k    = smem_red + 256;
+    float* tmp_v    = tmp_k + delta_dim;
+    float* tmp_ctx  = tmp_v + delta_dim;
+
+    int b = blockIdx.x;
+    if (b >= num_streams) return;
+    int tid = threadIdx.x;
+
+    int d  = d_embed;
+    int k  = local_k;
+    int M  = num_scales;
+    int ds = delta_dim;
+
+    int32_t* s_local_toks = local_toks + static_cast<size_t>(b) * k;
+    float*   s_local_emb  = local_emb  + static_cast<size_t>(b) * k * d;
+    float*   s_scales     = scales     + static_cast<size_t>(b) * M * d;
+    float*   s_prev_ctx   = prev_ctx   + static_cast<size_t>(b) * d;
+    float*   s_delta_S    = delta_S    + static_cast<size_t>(b) * ds * ds;
+
+    int pos = cursors[b];
+    if (pos >= end_limit) {
+        for (int idx = tid; idx < k; idx += blockDim.x) s_local_toks[idx] = -1;
+        for (int idx = tid; idx < k * d; idx += blockDim.x) s_local_emb[idx] = 0.0f;
+        for (int idx = tid; idx < M * d; idx += blockDim.x) s_scales[idx] = 0.0f;
+        for (int idx = tid; idx < d; idx += blockDim.x) s_prev_ctx[idx] = 0.0f;
+        for (int idx = tid; idx < ds * ds; idx += blockDim.x) s_delta_S[idx] = 0.0f;
+        pos = start_limit;
+        __syncthreads();
+    }
+
+    int32_t tok = ids[pos];
+    if (tid == 0) {
+        if (out_targets) out_targets[b] = ids[pos + 1];
+        cursors[b] = pos + 1;
+    }
+
+    const float* emb = embed + static_cast<size_t>(tok) * d;
+
+    // 1. Online associative Delta-rule write (bind previous context -> current token)
+    bool do_write = (ds > 0 && k > 0 && s_local_toks[0] >= 0);
+    if (do_write) {
+        float local_norm_sq = 0.0f;
+        for (int row = tid; row < ds; row += blockDim.x) {
+            const float* pk_row = P_k + static_cast<size_t>(row) * d;
+            const float* pv_row = P_v + static_cast<size_t>(row) * d;
+            float kv = 0.0f;
+            float vv = 0.0f;
+            for (int dim = 0; dim < d; ++dim) {
+                kv += pk_row[dim] * s_prev_ctx[dim];
+                vv += pv_row[dim] * emb[dim];
+            }
+            tmp_k[row] = kv;
+            tmp_v[row] = vv;
+            local_norm_sq += kv * kv;
+        }
+        smem_red[tid] = local_norm_sq;
+        __syncthreads();
+        for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+            if (tid < stride) smem_red[tid] += smem_red[tid + stride];
+            __syncthreads();
+        }
+        float norm_k = sqrtf(smem_red[0]);
+        float inv_nk = (norm_k > 1e-6f) ? (1.0f / norm_k) : 0.0f;
+        for (int row = tid; row < ds; row += blockDim.x) {
+            tmp_k[row] *= inv_nk;
+        }
+        __syncthreads();
+
+        for (int row = tid; row < ds; row += blockDim.x) {
+            float* s_row = s_delta_S + static_cast<size_t>(row) * ds;
+            float pred = 0.0f;
+            for (int col = 0; col < ds; ++col) pred += s_row[col] * tmp_k[col];
+            float err = tmp_v[row] - pred;
+            float coeff = delta_eta * err;
+            for (int col = 0; col < ds; ++col) {
+                s_row[col] = delta_gamma * s_row[col] + coeff * tmp_k[col];
+            }
+        }
+        __syncthreads();
+    }
+
+    // 2. Shift local NGRC window
+    for (int delay = k - 1; delay >= 1; --delay) {
+        float* dst_e = s_local_emb + static_cast<size_t>(delay) * d;
+        const float* src_e = s_local_emb + static_cast<size_t>(delay - 1) * d;
+        for (int dim = tid; dim < d; dim += blockDim.x) {
+            dst_e[dim] = src_e[dim];
+        }
+        if (tid == 0) {
+            s_local_toks[delay] = s_local_toks[delay - 1];
+        }
+        __syncthreads();
+    }
+    if (k > 0) {
+        for (int dim = tid; dim < d; dim += blockDim.x) {
+            s_local_emb[dim] = emb[dim];
+        }
+        if (tid == 0) {
+            s_local_toks[0] = tok;
+        }
+        __syncthreads();
+    }
+
+    // 3. Update multi-scale exponential reservoir
+    int total_sc = M * d;
+    for (int idx = tid; idx < total_sc; idx += blockDim.x) {
+        int sc  = idx / d;
+        int dim = idx - sc * d;
+        float alpha = alphas[sc];
+        s_scales[idx] = alpha * s_scales[idx] + (1.0f - alpha) * emb[dim];
+    }
+    __syncthreads();
+
+    // 4. Update context summary
+    for (int dim = tid; dim < d; dim += blockDim.x) {
+        float c_val = (M > 0) ? (0.5f * s_scales[dim] + 0.5f * emb[dim]) : emb[dim];
+        tmp_ctx[dim] = c_val;
+        s_prev_ctx[dim] = c_val;
+    }
+    __syncthreads();
+
+    // 5. Assemble feature vector out_r = [local_emb, scales, delta_readout]
+    if (!out_r_all) return;
+
+    float* out_r = out_r_all + static_cast<size_t>(b) * D_res;
+    int offset = 0;
+    if (k > 0) {
+        int cnt = k * d;
+        for (int idx = tid; idx < cnt; idx += blockDim.x) out_r[offset + idx] = s_local_emb[idx];
+        offset += cnt;
+    }
+    if (M > 0) {
+        int cnt = M * d;
+        for (int idx = tid; idx < cnt; idx += blockDim.x) out_r[offset + idx] = s_scales[idx];
+        offset += cnt;
+    }
+    if (ds > 0) {
+        float local_norm_sq = 0.0f;
+        for (int row = tid; row < ds; row += blockDim.x) {
+            const float* pk_row = P_k + static_cast<size_t>(row) * d;
+            float qv = 0.0f;
+            for (int dim = 0; dim < d; ++dim) qv += pk_row[dim] * tmp_ctx[dim];
+            tmp_k[row] = qv;
+            local_norm_sq += qv * qv;
+        }
+        smem_red[tid] = local_norm_sq;
+        __syncthreads();
+        for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+            if (tid < stride) smem_red[tid] += smem_red[tid + stride];
+            __syncthreads();
+        }
+        float norm_q = sqrtf(smem_red[0]);
+        float inv_nq = (norm_q > 1e-6f) ? (1.0f / norm_q) : 0.0f;
+        for (int row = tid; row < ds; row += blockDim.x) {
+            tmp_k[row] *= inv_nq;
+        }
+        __syncthreads();
+
+        for (int row = tid; row < ds; row += blockDim.x) {
+            const float* s_row = s_delta_S + static_cast<size_t>(row) * ds;
+            float val = 0.0f;
+            for (int col = 0; col < ds; ++col) val += s_row[col] * tmp_k[col];
+            out_r[offset + row] = val;
+        }
+    }
+}
+
+__global__ void rmsnorm_forward_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ g,
+    float* __restrict__ y,
+    float* __restrict__ inv_rms_out,
+    int dim, int batch_size, float eps)
+{
+    __shared__ float smem[256];
+    int b = blockIdx.x;
+    if (b >= batch_size) return;
+    int tid = threadIdx.x;
+
+    const float* x_row = x + static_cast<size_t>(b) * dim;
+    float* y_row       = y + static_cast<size_t>(b) * dim;
+
+    float local_sq = 0.0f;
+    for (int i = tid; i < dim; i += blockDim.x) {
+        float val = x_row[i];
+        local_sq += val * val;
+    }
+    smem[tid] = local_sq;
+    __syncthreads();
+
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) smem[tid] += smem[tid + stride];
+        __syncthreads();
+    }
+    float inv_rms = rsqrtf(smem[0] / static_cast<float>(dim) + eps);
+    if (tid == 0) inv_rms_out[b] = inv_rms;
+
+    for (int i = tid; i < dim; i += blockDim.x) {
+        y_row[i] = x_row[i] * inv_rms * g[i];
+    }
+}
+
+__global__ void rmsnorm_backward_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ inv_rms_arr,
+    const float* __restrict__ g,
+    const float* __restrict__ dy,
+    float* __restrict__ dx,
+    float* __restrict__ gg,
+    int dim, int batch_size)
+{
+    __shared__ float smem[256];
+    int b = blockIdx.x;
+    if (b >= batch_size) return;
+    int tid = threadIdx.x;
+
+    const float* x_row  = x  + static_cast<size_t>(b) * dim;
+    const float* dy_row = dy + static_cast<size_t>(b) * dim;
+    float* dx_row       = dx + static_cast<size_t>(b) * dim;
+    float inv_rms       = inv_rms_arr[b];
+
+    float local_dot = 0.0f;
+    for (int i = tid; i < dim; i += blockDim.x) {
+        float xhat = x_row[i] * inv_rms;
+        float dy_i = dy_row[i];
+        atomicAdd(&gg[i], dy_i * xhat);
+        local_dot += (dy_i * g[i]) * xhat;
+    }
+    smem[tid] = local_dot;
+    __syncthreads();
+
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) smem[tid] += smem[tid + stride];
+        __syncthreads();
+    }
+    float mean_c = smem[0] / static_cast<float>(dim);
+
+    for (int i = tid; i < dim; i += blockDim.x) {
+        float xhat = x_row[i] * inv_rms;
+        dx_row[i] = inv_rms * (dy_row[i] * g[i] - xhat * mean_c);
+    }
+}
+
+__global__ void swiglu_forward_kernel(
+    const float* __restrict__ gate,
+    const float* __restrict__ up,
+    float* __restrict__ mid,
+    int total)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    float a = gate[idx];
+    float b = up[idx];
+    mid[idx] = (a / (1.0f + expf(-a))) * b;
+}
+
+__global__ void swiglu_backward_kernel(
+    const float* __restrict__ gate,
+    const float* __restrict__ up,
+    const float* __restrict__ dmid,
+    float* __restrict__ dgate,
+    float* __restrict__ dup,
+    int total)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    float a = gate[idx];
+    float b = up[idx];
+    float dm = dmid[idx];
+    float sig = 1.0f / (1.0f + expf(-a));
+    float silu_a = a * sig;
+    dup[idx] = dm * silu_a;
+    dgate[idx] = dm * b * sig * (1.0f + a * (1.0f - sig));
+}
+
+__global__ void residual_add_kernel(
+    float* __restrict__ dst,
+    const float* __restrict__ src,
+    int total)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    dst[idx] += src[idx];
+}
+
+__global__ void scatter_embed_grad_kernel(
+    const float* __restrict__ dr,
+    const int32_t* __restrict__ local_toks,
+    int D_res, int local_k, int d_embed, int vocab_size, int batch_size,
+    float* __restrict__ g_embed)
+{
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t per_sample = static_cast<size_t>(local_k) * d_embed;
+    size_t total = static_cast<size_t>(batch_size) * per_sample;
+    if (idx >= total) return;
+
+    int b = static_cast<int>(idx / per_sample);
+    size_t rem = idx - static_cast<size_t>(b) * per_sample;
+    int delay = static_cast<int>(rem / d_embed);
+    int dim   = static_cast<int>(rem - static_cast<size_t>(delay) * d_embed);
+
+    int32_t tok = local_toks[static_cast<size_t>(b) * local_k + delay];
+    if (tok < 0 || tok >= vocab_size) return;
+
+    float grad_val = dr[static_cast<size_t>(b) * D_res + rem];
+    atomicAdd(&g_embed[static_cast<size_t>(tok) * d_embed + dim], grad_val);
+}
+
+__global__ void v2_softmax_ce_backward_kernel(
+    const float* __restrict__ logits,
+    const int32_t* __restrict__ targets,
+    int V, int batch_size,
+    float* __restrict__ dlogits,
+    float* __restrict__ d_loss_accum)
+{
+    __shared__ float smem[256];
+    int b = blockIdx.x;
+    if (b >= batch_size) return;
+
+    int tid = threadIdx.x;
+    const float* row_lg = logits + static_cast<size_t>(b) * V;
+    float* row_dlg      = dlogits + static_cast<size_t>(b) * V;
+
+    float local_max = -1e38f;
+    for (int v = tid; v < V; v += blockDim.x) {
+        float val = row_lg[v];
+        if (val > local_max) local_max = val;
+    }
+    smem[tid] = local_max;
+    __syncthreads();
+
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (tid < stride && smem[tid + stride] > smem[tid]) {
+            smem[tid] = smem[tid + stride];
+        }
+        __syncthreads();
+    }
+    float max_val = smem[0];
+
+    float local_sum = 0.0f;
+    for (int v = tid; v < V; v += blockDim.x) {
+        float ex = expf(row_lg[v] - max_val);
+        row_dlg[v] = ex;
+        local_sum += ex;
+    }
+    smem[tid] = local_sum;
+    __syncthreads();
+
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) smem[tid] += smem[tid + stride];
+        __syncthreads();
+    }
+    float sum_exp = smem[0];
+    float inv_b = 1.0f / static_cast<float>(batch_size);
+    float scale = inv_b / sum_exp;
+
+    for (int v = tid; v < V; v += blockDim.x) {
+        row_dlg[v] *= scale;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        int target = targets[b];
+        row_dlg[target] -= inv_b;
+        float loss = (max_val + logf(sum_exp)) - row_lg[target];
+        atomicAdd(d_loss_accum, loss * inv_b);
+    }
 }
 
 inline int grid_1d(size_t count, int block = 256) {
@@ -841,6 +1250,725 @@ void LaercGpuTrainer::download_weights(LAERCModel& model) const {
     st.d_b1.download(model.b1.data(), model.b1.size());
     st.d_W2.download(model.W2.data(), model.W2.size());
     st.d_b2.download(model.b2.data(), model.b2.size());
+    model.t_adam = st.step;
+}
+
+// -------------------- LAERC v2 GPU Trainer --------------------
+
+struct GpuSwiGLUBlock {
+    DeviceBuffer<float> g_norm, W_gate, W_up, W_down;
+    DeviceBuffer<float> mg_norm, vg_norm;
+    DeviceBuffer<float> mW_gate, vW_gate;
+    DeviceBuffer<float> mW_up,   vW_up;
+    DeviceBuffer<float> mW_down, vW_down;
+    DeviceBuffer<float> gg_norm, gW_gate, gW_up, gW_down;
+
+    // Layer activations
+    DeviceBuffer<float> x_in, u_norm, inv_rms_blk, gate, up, mid;
+};
+
+struct LaercV2GpuTrainer::Impl {
+    LAERCv2Config cfg;
+    int D_res = 0;
+    int batch_size = 0;
+    int start_limit = 0;
+    int end_limit = 0;
+    int64_t step = 0;
+
+    cudaStream_t stream = nullptr;
+    cublasHandle_t cublas = nullptr;
+
+    // Corpus & fixed reservoir constants
+    DeviceBuffer<int32_t> d_ids;
+    DeviceBuffer<float> d_alphas, d_P_k, d_P_v;
+
+    // Trainable parameters
+    DeviceBuffer<float> d_embed;
+    DeviceBuffer<float> d_g_in, d_W_in, d_b_in;
+    std::vector<GpuSwiGLUBlock> layers;
+    DeviceBuffer<float> d_g_final, d_W_head, d_b_head;
+
+    // Optimizer moments
+    DeviceBuffer<float> d_m_embed, d_v_embed;
+    DeviceBuffer<float> d_mg_in, d_vg_in, d_mW_in, d_vW_in, d_mb_in, d_vb_in;
+    DeviceBuffer<float> d_mg_final, d_vg_final, d_mW_head, d_vW_head, d_mb_head, d_vb_head;
+
+    // Parameter gradients
+    DeviceBuffer<float> d_g_embed;
+    DeviceBuffer<float> d_gg_in, d_gW_in, d_gb_in;
+    DeviceBuffer<float> d_gg_final, d_gW_head, d_gb_head;
+
+    // Training streaming reservoir state
+    DeviceBuffer<int>     d_cursors;
+    DeviceBuffer<int32_t> d_local_toks;
+    DeviceBuffer<float>   d_local_emb;
+    DeviceBuffer<float>   d_scales;
+    DeviceBuffer<float>   d_prev_ctx;
+    DeviceBuffer<float>   d_delta_S;
+
+    // Validation streaming reservoir state (isolated from training streams)
+    DeviceBuffer<int>     d_ev_cursors;
+    DeviceBuffer<int32_t> d_ev_local_toks;
+    DeviceBuffer<float>   d_ev_local_emb;
+    DeviceBuffer<float>   d_ev_scales;
+    DeviceBuffer<float>   d_ev_prev_ctx;
+    DeviceBuffer<float>   d_ev_delta_S;
+
+    // Forward/backward activation scratch
+    DeviceBuffer<int32_t> d_targets;
+    DeviceBuffer<float>   d_r_feat, d_r_norm, d_inv_rms_in;
+    DeviceBuffer<float>   d_x_final, d_y_norm, d_inv_rms_final;
+    DeviceBuffer<float>   d_logits, d_dlogits;
+    DeviceBuffer<float>   d_dy, d_dx, d_dx_branch, d_du;
+    DeviceBuffer<float>   d_dmid, d_dgate, d_dup;
+    DeviceBuffer<float>   d_dr_norm, d_dr;
+
+    // Scalars
+    DeviceBuffer<float>   d_grad_sq;
+    DeviceBuffer<float>   d_loss_accum;
+    DeviceBuffer<float>   d_eval_loss;
+
+    ~Impl() {
+        if (cublas) cublasDestroy(cublas);
+        if (stream) cudaStreamDestroy(stream);
+    }
+
+    size_t reservoir_smem_bytes() const {
+        return static_cast<size_t>(256 + 2 * cfg.delta_dim + cfg.d_embed) * sizeof(float);
+    }
+
+    void forward_from_features_and_ce(int B, float* loss_dst) {
+        int D = D_res;
+        int H = cfg.d_hidden;
+        int F = cfg.d_ff;
+        int L = cfg.num_layers;
+        int V = cfg.vocab_size;
+
+        const float alpha_1 = 1.0f;
+        const float beta_0  = 0.0f;
+
+        rmsnorm_forward_kernel<<<B, 256, 0, stream>>>(
+            d_r_feat.ptr, d_g_in.ptr, d_r_norm.ptr, d_inv_rms_in.ptr,
+            D, B, cfg.norm_eps);
+        CUDA_CHECK(cudaGetLastError());
+
+        float* x0_ptr = (L > 0) ? layers[0].x_in.ptr : d_x_final.ptr;
+        CUBLAS_CHECK(cublasSgemm(
+            cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+            H, B, D,
+            &alpha_1, d_W_in.ptr, D,
+            d_r_norm.ptr, D,
+            &beta_0, x0_ptr, H));
+
+        int bh = B * H;
+        if (bh > 0) {
+            bias_add_kernel<<<grid_1d(static_cast<size_t>(bh)), 256, 0, stream>>>(
+                x0_ptr, d_b_in.ptr, H, bh);
+            CUDA_CHECK(cudaGetLastError());
+        }
+
+        int bf = B * F;
+        for (int l = 0; l < L; ++l) {
+            auto& blk = layers[static_cast<size_t>(l)];
+            float* next_ptr = (l + 1 < L) ? layers[static_cast<size_t>(l + 1)].x_in.ptr : d_x_final.ptr;
+
+            rmsnorm_forward_kernel<<<B, 256, 0, stream>>>(
+                blk.x_in.ptr, blk.g_norm.ptr, blk.u_norm.ptr, blk.inv_rms_blk.ptr,
+                H, B, cfg.norm_eps);
+            CUDA_CHECK(cudaGetLastError());
+
+            CUBLAS_CHECK(cublasSgemm(
+                cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                F, B, H,
+                &alpha_1, blk.W_gate.ptr, H,
+                blk.u_norm.ptr, H,
+                &beta_0, blk.gate.ptr, F));
+
+            CUBLAS_CHECK(cublasSgemm(
+                cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                F, B, H,
+                &alpha_1, blk.W_up.ptr, H,
+                blk.u_norm.ptr, H,
+                &beta_0, blk.up.ptr, F));
+
+            if (bf > 0) {
+                swiglu_forward_kernel<<<grid_1d(static_cast<size_t>(bf)), 256, 0, stream>>>(
+                    blk.gate.ptr, blk.up.ptr, blk.mid.ptr, bf);
+                CUDA_CHECK(cudaGetLastError());
+            }
+
+            CUBLAS_CHECK(cublasSgemm(
+                cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                H, B, F,
+                &alpha_1, blk.W_down.ptr, F,
+                blk.mid.ptr, F,
+                &beta_0, next_ptr, H));
+
+            if (bh > 0) {
+                residual_add_kernel<<<grid_1d(static_cast<size_t>(bh)), 256, 0, stream>>>(
+                    next_ptr, blk.x_in.ptr, bh);
+                CUDA_CHECK(cudaGetLastError());
+            }
+        }
+
+        rmsnorm_forward_kernel<<<B, 256, 0, stream>>>(
+            d_x_final.ptr, d_g_final.ptr, d_y_norm.ptr, d_inv_rms_final.ptr,
+            H, B, cfg.norm_eps);
+        CUDA_CHECK(cudaGetLastError());
+
+        CUBLAS_CHECK(cublasSgemm(
+            cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+            V, B, H,
+            &alpha_1, d_W_head.ptr, H,
+            d_y_norm.ptr, H,
+            &beta_0, d_logits.ptr, V));
+
+        int bv = B * V;
+        if (bv > 0) {
+            bias_add_kernel<<<grid_1d(static_cast<size_t>(bv)), 256, 0, stream>>>(
+                d_logits.ptr, d_b_head.ptr, V, bv);
+            CUDA_CHECK(cudaGetLastError());
+        }
+
+        v2_softmax_ce_backward_kernel<<<B, 256, 0, stream>>>(
+            d_logits.ptr, d_targets.ptr, V, B, d_dlogits.ptr, loss_dst);
+        CUDA_CHECK(cudaGetLastError());
+    }
+};
+
+LaercV2GpuTrainer::LaercV2GpuTrainer(
+    const LAERCv2Model& model,
+    const std::vector<int32_t>& ids,
+    int train_start, int train_end,
+    int batch_size, uint64_t seed)
+    : impl_(new Impl())
+{
+    auto& st = *impl_;
+    if (batch_size <= 0) throw std::runtime_error("invalid batch_size for LaercV2GpuTrainer");
+    st.cfg = model.cfg;
+    st.D_res = model.res_dim();
+    st.batch_size = batch_size;
+    st.start_limit = train_start;
+    st.end_limit = train_end;
+    st.step = model.t_adam;
+
+    CUDA_CHECK(cudaStreamCreate(&st.stream));
+    CUBLAS_CHECK(cublasCreate(&st.cublas));
+    CUBLAS_CHECK(cublasSetStream(st.cublas, st.stream));
+
+    int B  = batch_size;
+    int D  = st.D_res;
+    int H  = st.cfg.d_hidden;
+    int F  = st.cfg.d_ff;
+    int L  = st.cfg.num_layers;
+    int V  = st.cfg.vocab_size;
+    int d  = st.cfg.d_embed;
+    int k  = st.cfg.local_k;
+    int M  = st.cfg.num_scales;
+    int ds = st.cfg.delta_dim;
+
+    st.d_ids.allocate(ids.size());
+    st.d_alphas.allocate(model.alphas.size());
+    st.d_P_k.allocate(model.P_k.size());
+    st.d_P_v.allocate(model.P_v.size());
+
+    st.d_embed.allocate(model.embed.size());
+    st.d_g_in.allocate(model.g_in.size());
+    st.d_W_in.allocate(model.W_in.size());
+    st.d_b_in.allocate(model.b_in.size());
+    st.d_g_final.allocate(model.g_final.size());
+    st.d_W_head.allocate(model.W_head.size());
+    st.d_b_head.allocate(model.b_head.size());
+
+    if (st.cfg.train_embed) {
+        st.d_m_embed.allocate(model.embed.size());
+        st.d_v_embed.allocate(model.embed.size());
+        st.d_g_embed.allocate(model.embed.size());
+    }
+    st.d_mg_in.allocate(model.g_in.size());     st.d_vg_in.allocate(model.g_in.size());
+    st.d_mW_in.allocate(model.W_in.size());     st.d_vW_in.allocate(model.W_in.size());
+    st.d_mb_in.allocate(model.b_in.size());     st.d_vb_in.allocate(model.b_in.size());
+    st.d_mg_final.allocate(model.g_final.size()); st.d_vg_final.allocate(model.g_final.size());
+    st.d_mW_head.allocate(model.W_head.size()); st.d_vW_head.allocate(model.W_head.size());
+    st.d_mb_head.allocate(model.b_head.size()); st.d_vb_head.allocate(model.b_head.size());
+
+    st.d_gg_in.allocate(model.g_in.size());
+    st.d_gW_in.allocate(model.W_in.size());
+    st.d_gb_in.allocate(model.b_in.size());
+    st.d_gg_final.allocate(model.g_final.size());
+    st.d_gW_head.allocate(model.W_head.size());
+    st.d_gb_head.allocate(model.b_head.size());
+
+    st.layers.resize(static_cast<size_t>(L));
+    for (int l = 0; l < L; ++l) {
+        const auto& h_blk = model.layers[static_cast<size_t>(l)];
+        auto& g_blk = st.layers[static_cast<size_t>(l)];
+        g_blk.g_norm.allocate(h_blk.g_norm.size());
+        g_blk.W_gate.allocate(h_blk.W_gate.size());
+        g_blk.W_up.allocate(h_blk.W_up.size());
+        g_blk.W_down.allocate(h_blk.W_down.size());
+
+        g_blk.mg_norm.allocate(h_blk.g_norm.size()); g_blk.vg_norm.allocate(h_blk.g_norm.size());
+        g_blk.mW_gate.allocate(h_blk.W_gate.size()); g_blk.vW_gate.allocate(h_blk.W_gate.size());
+        g_blk.mW_up.allocate(h_blk.W_up.size());     g_blk.vW_up.allocate(h_blk.W_up.size());
+        g_blk.mW_down.allocate(h_blk.W_down.size()); g_blk.vW_down.allocate(h_blk.W_down.size());
+
+        g_blk.gg_norm.allocate(h_blk.g_norm.size());
+        g_blk.gW_gate.allocate(h_blk.W_gate.size());
+        g_blk.gW_up.allocate(h_blk.W_up.size());
+        g_blk.gW_down.allocate(h_blk.W_down.size());
+
+        g_blk.x_in.allocate(static_cast<size_t>(B) * H);
+        g_blk.u_norm.allocate(static_cast<size_t>(B) * H);
+        g_blk.inv_rms_blk.allocate(static_cast<size_t>(B));
+        g_blk.gate.allocate(static_cast<size_t>(B) * F);
+        g_blk.up.allocate(static_cast<size_t>(B) * F);
+        g_blk.mid.allocate(static_cast<size_t>(B) * F);
+    }
+
+    // Streaming reservoir buffers (train + eval)
+    st.d_cursors.allocate(static_cast<size_t>(B));
+    st.d_local_toks.allocate(static_cast<size_t>(B) * k);
+    st.d_local_emb.allocate(static_cast<size_t>(B) * k * d);
+    st.d_scales.allocate(static_cast<size_t>(B) * M * d);
+    st.d_prev_ctx.allocate(static_cast<size_t>(B) * d);
+    st.d_delta_S.allocate(static_cast<size_t>(B) * ds * ds);
+
+    st.d_ev_cursors.allocate(static_cast<size_t>(B));
+    st.d_ev_local_toks.allocate(static_cast<size_t>(B) * k);
+    st.d_ev_local_emb.allocate(static_cast<size_t>(B) * k * d);
+    st.d_ev_scales.allocate(static_cast<size_t>(B) * M * d);
+    st.d_ev_prev_ctx.allocate(static_cast<size_t>(B) * d);
+    st.d_ev_delta_S.allocate(static_cast<size_t>(B) * ds * ds);
+
+    // Scratch activations
+    st.d_targets.allocate(static_cast<size_t>(B));
+    st.d_r_feat.allocate(static_cast<size_t>(B) * D);
+    st.d_r_norm.allocate(static_cast<size_t>(B) * D);
+    st.d_inv_rms_in.allocate(static_cast<size_t>(B));
+    st.d_x_final.allocate(static_cast<size_t>(B) * H);
+    st.d_y_norm.allocate(static_cast<size_t>(B) * H);
+    st.d_inv_rms_final.allocate(static_cast<size_t>(B));
+    st.d_logits.allocate(static_cast<size_t>(B) * V);
+    st.d_dlogits.allocate(static_cast<size_t>(B) * V);
+    st.d_dy.allocate(static_cast<size_t>(B) * H);
+    st.d_dx.allocate(static_cast<size_t>(B) * H);
+    st.d_dx_branch.allocate(static_cast<size_t>(B) * H);
+    st.d_du.allocate(static_cast<size_t>(B) * H);
+    st.d_dmid.allocate(static_cast<size_t>(B) * F);
+    st.d_dgate.allocate(static_cast<size_t>(B) * F);
+    st.d_dup.allocate(static_cast<size_t>(B) * F);
+    st.d_dr_norm.allocate(static_cast<size_t>(B) * D);
+    st.d_dr.allocate(static_cast<size_t>(B) * D);
+
+    st.d_grad_sq.allocate(1);
+    st.d_loss_accum.allocate(1);
+    st.d_eval_loss.allocate(1);
+
+    // Upload static & initial weights
+    st.d_ids.upload_async(ids.data(), ids.size(), st.stream);
+    st.d_alphas.upload_async(model.alphas.data(), model.alphas.size(), st.stream);
+    st.d_P_k.upload_async(model.P_k.data(), model.P_k.size(), st.stream);
+    st.d_P_v.upload_async(model.P_v.data(), model.P_v.size(), st.stream);
+
+    st.d_embed.upload_async(model.embed.data(), model.embed.size(), st.stream);
+    st.d_g_in.upload_async(model.g_in.data(), model.g_in.size(), st.stream);
+    st.d_W_in.upload_async(model.W_in.data(), model.W_in.size(), st.stream);
+    st.d_b_in.upload_async(model.b_in.data(), model.b_in.size(), st.stream);
+    st.d_g_final.upload_async(model.g_final.data(), model.g_final.size(), st.stream);
+    st.d_W_head.upload_async(model.W_head.data(), model.W_head.size(), st.stream);
+    st.d_b_head.upload_async(model.b_head.data(), model.b_head.size(), st.stream);
+
+    if (st.cfg.train_embed) {
+        st.d_m_embed.zero_async(st.stream);
+        st.d_v_embed.zero_async(st.stream);
+    }
+    st.d_mg_in.zero_async(st.stream);     st.d_vg_in.zero_async(st.stream);
+    st.d_mW_in.zero_async(st.stream);     st.d_vW_in.zero_async(st.stream);
+    st.d_mb_in.zero_async(st.stream);     st.d_vb_in.zero_async(st.stream);
+    st.d_mg_final.zero_async(st.stream);  st.d_vg_final.zero_async(st.stream);
+    st.d_mW_head.zero_async(st.stream);   st.d_vW_head.zero_async(st.stream);
+    st.d_mb_head.zero_async(st.stream);   st.d_vb_head.zero_async(st.stream);
+
+    for (int l = 0; l < L; ++l) {
+        const auto& h_blk = model.layers[static_cast<size_t>(l)];
+        auto& g_blk = st.layers[static_cast<size_t>(l)];
+        g_blk.g_norm.upload_async(h_blk.g_norm.data(), h_blk.g_norm.size(), st.stream);
+        g_blk.W_gate.upload_async(h_blk.W_gate.data(), h_blk.W_gate.size(), st.stream);
+        g_blk.W_up.upload_async(h_blk.W_up.data(), h_blk.W_up.size(), st.stream);
+        g_blk.W_down.upload_async(h_blk.W_down.data(), h_blk.W_down.size(), st.stream);
+
+        g_blk.mg_norm.zero_async(st.stream); g_blk.vg_norm.zero_async(st.stream);
+        g_blk.mW_gate.zero_async(st.stream); g_blk.vW_gate.zero_async(st.stream);
+        g_blk.mW_up.zero_async(st.stream);   g_blk.vW_up.zero_async(st.stream);
+        g_blk.mW_down.zero_async(st.stream); g_blk.vW_down.zero_async(st.stream);
+    }
+
+    // Initialize streaming cursors spaced across [train_start, train_end)
+    int span = std::max(1, st.end_limit - st.start_limit);
+    RNG rng(seed + 1337);
+    std::vector<int> h_cursors(static_cast<size_t>(B));
+    for (int b = 0; b < B; ++b) {
+        int base = st.start_limit + static_cast<int>((static_cast<int64_t>(b) * span) / B);
+        int jitter = (span > B * 4) ? rng.below(span / B) : 0;
+        int pos = base + jitter;
+        if (pos >= st.end_limit) pos = st.start_limit;
+        h_cursors[static_cast<size_t>(b)] = pos;
+    }
+    st.d_cursors.upload_async(h_cursors.data(), h_cursors.size(), st.stream);
+
+    std::vector<int32_t> h_neg1(static_cast<size_t>(B) * k, -1);
+    if (!h_neg1.empty()) {
+        st.d_local_toks.upload_async(h_neg1.data(), h_neg1.size(), st.stream);
+    }
+    st.d_local_emb.zero_async(st.stream);
+    st.d_scales.zero_async(st.stream);
+    st.d_prev_ctx.zero_async(st.stream);
+    st.d_delta_S.zero_async(st.stream);
+
+    st.d_loss_accum.zero_async(st.stream);
+    st.d_eval_loss.zero_async(st.stream);
+
+    CUDA_CHECK(cudaStreamSynchronize(st.stream));
+}
+
+LaercV2GpuTrainer::~LaercV2GpuTrainer() = default;
+
+void LaercV2GpuTrainer::prime_reservoirs(int prime_steps) {
+    auto& st = *impl_;
+    size_t smem = st.reservoir_smem_bytes();
+    for (int p = 0; p < prime_steps; ++p) {
+        v2_reservoir_step_kernel<<<st.batch_size, 256, smem, st.stream>>>(
+            st.d_ids.ptr, st.d_embed.ptr, st.d_P_k.ptr, st.d_P_v.ptr, st.d_alphas.ptr,
+            st.cfg.d_embed, st.cfg.local_k, st.cfg.num_scales, st.cfg.delta_dim, st.D_res,
+            st.cfg.delta_gamma, st.cfg.delta_eta,
+            st.start_limit, st.end_limit, st.batch_size,
+            st.d_cursors.ptr, st.d_local_toks.ptr, st.d_local_emb.ptr,
+            st.d_scales.ptr, st.d_prev_ctx.ptr, st.d_delta_S.ptr,
+            nullptr, nullptr);
+        CUDA_CHECK(cudaGetLastError());
+    }
+    CUDA_CHECK(cudaStreamSynchronize(st.stream));
+}
+
+void LaercV2GpuTrainer::train_step(float lr) {
+    auto& st = *impl_;
+    int B  = st.batch_size;
+    int D  = st.D_res;
+    int H  = st.cfg.d_hidden;
+    int F  = st.cfg.d_ff;
+    int L  = st.cfg.num_layers;
+    int V  = st.cfg.vocab_size;
+
+    const float alpha_1 = 1.0f;
+    const float beta_0  = 0.0f;
+    const float beta_1  = 1.0f;
+
+    // 1. Advance O(1) streaming reservoirs + build d_r_feat [B x D] + targets [B]
+    v2_reservoir_step_kernel<<<B, 256, st.reservoir_smem_bytes(), st.stream>>>(
+        st.d_ids.ptr, st.d_embed.ptr, st.d_P_k.ptr, st.d_P_v.ptr, st.d_alphas.ptr,
+        st.cfg.d_embed, st.cfg.local_k, st.cfg.num_scales, st.cfg.delta_dim, D,
+        st.cfg.delta_gamma, st.cfg.delta_eta,
+        st.start_limit, st.end_limit, B,
+        st.d_cursors.ptr, st.d_local_toks.ptr, st.d_local_emb.ptr,
+        st.d_scales.ptr, st.d_prev_ctx.ptr, st.d_delta_S.ptr,
+        st.d_r_feat.ptr, st.d_targets.ptr);
+    CUDA_CHECK(cudaGetLastError());
+
+    // 2. Forward through deep instantaneous SwiGLU decoder + Softmax CE
+    st.forward_from_features_and_ce(B, st.d_loss_accum.ptr);
+
+    // 3. Backward: Head
+    CUBLAS_CHECK(cublasSgemm(
+        st.cublas, CUBLAS_OP_N, CUBLAS_OP_T,
+        H, V, B,
+        &alpha_1, st.d_y_norm.ptr, H,
+        st.d_dlogits.ptr, V,
+        &beta_0, st.d_gW_head.ptr, H));
+
+    sum_rows_kernel<<<grid_1d(static_cast<size_t>(V)), 256, 0, st.stream>>>(
+        st.d_dlogits.ptr, B, V, st.d_gb_head.ptr);
+    CUDA_CHECK(cudaGetLastError());
+
+    CUBLAS_CHECK(cublasSgemm(
+        st.cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+        H, B, V,
+        &alpha_1, st.d_W_head.ptr, H,
+        st.d_dlogits.ptr, V,
+        &beta_0, st.d_dy.ptr, H));
+
+    // Final RMSNorm backward -> d_dx
+    st.d_gg_final.zero_async(st.stream);
+    rmsnorm_backward_kernel<<<B, 256, 0, st.stream>>>(
+        st.d_x_final.ptr, st.d_inv_rms_final.ptr, st.d_g_final.ptr,
+        st.d_dy.ptr, st.d_dx.ptr, st.d_gg_final.ptr, H, B);
+    CUDA_CHECK(cudaGetLastError());
+
+    // 4. Backward: Residual SwiGLU blocks
+    int bh = B * H;
+    int bf = B * F;
+    for (int l = L - 1; l >= 0; --l) {
+        auto& blk = st.layers[static_cast<size_t>(l)];
+
+        CUBLAS_CHECK(cublasSgemm(
+            st.cublas, CUBLAS_OP_N, CUBLAS_OP_T,
+            F, H, B,
+            &alpha_1, blk.mid.ptr, F,
+            st.d_dx.ptr, H,
+            &beta_0, blk.gW_down.ptr, F));
+
+        CUBLAS_CHECK(cublasSgemm(
+            st.cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+            F, B, H,
+            &alpha_1, blk.W_down.ptr, F,
+            st.d_dx.ptr, H,
+            &beta_0, st.d_dmid.ptr, F));
+
+        if (bf > 0) {
+            swiglu_backward_kernel<<<grid_1d(static_cast<size_t>(bf)), 256, 0, st.stream>>>(
+                blk.gate.ptr, blk.up.ptr, st.d_dmid.ptr, st.d_dgate.ptr, st.d_dup.ptr, bf);
+            CUDA_CHECK(cudaGetLastError());
+        }
+
+        CUBLAS_CHECK(cublasSgemm(
+            st.cublas, CUBLAS_OP_N, CUBLAS_OP_T,
+            H, F, B,
+            &alpha_1, blk.u_norm.ptr, H,
+            st.d_dgate.ptr, F,
+            &beta_0, blk.gW_gate.ptr, H));
+
+        CUBLAS_CHECK(cublasSgemm(
+            st.cublas, CUBLAS_OP_N, CUBLAS_OP_T,
+            H, F, B,
+            &alpha_1, blk.u_norm.ptr, H,
+            st.d_dup.ptr, F,
+            &beta_0, blk.gW_up.ptr, H));
+
+        CUBLAS_CHECK(cublasSgemm(
+            st.cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+            H, B, F,
+            &alpha_1, blk.W_gate.ptr, H,
+            st.d_dgate.ptr, F,
+            &beta_0, st.d_du.ptr, H));
+
+        CUBLAS_CHECK(cublasSgemm(
+            st.cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+            H, B, F,
+            &alpha_1, blk.W_up.ptr, H,
+            st.d_dup.ptr, F,
+            &beta_1, st.d_du.ptr, H));
+
+        blk.gg_norm.zero_async(st.stream);
+        rmsnorm_backward_kernel<<<B, 256, 0, st.stream>>>(
+            blk.x_in.ptr, blk.inv_rms_blk.ptr, blk.g_norm.ptr,
+            st.d_du.ptr, st.d_dx_branch.ptr, blk.gg_norm.ptr, H, B);
+        CUDA_CHECK(cudaGetLastError());
+
+        if (bh > 0) {
+            residual_add_kernel<<<grid_1d(static_cast<size_t>(bh)), 256, 0, st.stream>>>(
+                st.d_dx.ptr, st.d_dx_branch.ptr, bh);
+            CUDA_CHECK(cudaGetLastError());
+        }
+    }
+
+    // 5. Backward: Input projection & Input RMSNorm
+    CUBLAS_CHECK(cublasSgemm(
+        st.cublas, CUBLAS_OP_N, CUBLAS_OP_T,
+        D, H, B,
+        &alpha_1, st.d_r_norm.ptr, D,
+        st.d_dx.ptr, H,
+        &beta_0, st.d_gW_in.ptr, D));
+
+    sum_rows_kernel<<<grid_1d(static_cast<size_t>(H)), 256, 0, st.stream>>>(
+        st.d_dx.ptr, B, H, st.d_gb_in.ptr);
+    CUDA_CHECK(cudaGetLastError());
+
+    CUBLAS_CHECK(cublasSgemm(
+        st.cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+        D, B, H,
+        &alpha_1, st.d_W_in.ptr, D,
+        st.d_dx.ptr, H,
+        &beta_0, st.d_dr_norm.ptr, D));
+
+    st.d_gg_in.zero_async(st.stream);
+    rmsnorm_backward_kernel<<<B, 256, 0, st.stream>>>(
+        st.d_r_feat.ptr, st.d_inv_rms_in.ptr, st.d_g_in.ptr,
+        st.d_dr_norm.ptr, st.d_dr.ptr, st.d_gg_in.ptr, D, B);
+    CUDA_CHECK(cudaGetLastError());
+
+    // 6. Local BPTT-free embedding gradient scatter
+    if (st.cfg.train_embed) {
+        st.d_g_embed.zero_async(st.stream);
+        size_t scatter_total = static_cast<size_t>(B) * st.cfg.local_k * st.cfg.d_embed;
+        if (scatter_total > 0) {
+            scatter_embed_grad_kernel<<<grid_1d(scatter_total), 256, 0, st.stream>>>(
+                st.d_dr.ptr, st.d_local_toks.ptr,
+                D, st.cfg.local_k, st.cfg.d_embed, V, B, st.d_g_embed.ptr);
+            CUDA_CHECK(cudaGetLastError());
+        }
+    }
+
+    // 7. Global L2 norm squared
+    st.d_grad_sq.zero_async(st.stream);
+    auto accum_sq = [&](const DeviceBuffer<float>& buf) {
+        if (buf.count == 0) return;
+        int blocks = std::min(grid_1d(buf.count, 256), 256);
+        if (blocks > 0) {
+            l2_norm_sq_kernel<<<blocks, 256, 0, st.stream>>>(buf.ptr, buf.count, st.d_grad_sq.ptr);
+            CUDA_CHECK(cudaGetLastError());
+        }
+    };
+
+    if (st.cfg.train_embed) accum_sq(st.d_g_embed);
+    accum_sq(st.d_gg_in);
+    accum_sq(st.d_gW_in);
+    accum_sq(st.d_gb_in);
+    for (int l = 0; l < L; ++l) {
+        const auto& blk = st.layers[static_cast<size_t>(l)];
+        accum_sq(blk.gg_norm);
+        accum_sq(blk.gW_gate);
+        accum_sq(blk.gW_up);
+        accum_sq(blk.gW_down);
+    }
+    accum_sq(st.d_gg_final);
+    accum_sq(st.d_gW_head);
+    accum_sq(st.d_gb_head);
+
+    // 8. Fused AdamW update
+    st.step++;
+    float inv_bc1 = 1.0f / (1.0f - std::pow(st.cfg.beta1, static_cast<float>(st.step)));
+    float inv_bc2 = 1.0f / (1.0f - std::pow(st.cfg.beta2, static_cast<float>(st.step)));
+
+    auto run_adamw = [&](DeviceBuffer<float>& p_buf, const DeviceBuffer<float>& g_buf,
+                         DeviceBuffer<float>& m_buf, DeviceBuffer<float>& v_buf, float wd) {
+        if (p_buf.count == 0) return;
+        adamw_update_kernel<<<grid_1d(p_buf.count, 256), 256, 0, st.stream>>>(
+            p_buf.ptr, g_buf.ptr, m_buf.ptr, v_buf.ptr, p_buf.count,
+            st.d_grad_sq.ptr, st.cfg.clip_norm, lr, wd,
+            st.cfg.beta1, st.cfg.beta2, st.cfg.eps, inv_bc1, inv_bc2);
+        CUDA_CHECK(cudaGetLastError());
+    };
+
+    if (st.cfg.train_embed) {
+        run_adamw(st.d_embed, st.d_g_embed, st.d_m_embed, st.d_v_embed, st.cfg.wd);
+    }
+    run_adamw(st.d_g_in, st.d_gg_in, st.d_mg_in, st.d_vg_in, 0.0f);
+    run_adamw(st.d_W_in, st.d_gW_in, st.d_mW_in, st.d_vW_in, st.cfg.wd);
+    run_adamw(st.d_b_in, st.d_gb_in, st.d_mb_in, st.d_vb_in, 0.0f);
+    for (int l = 0; l < L; ++l) {
+        auto& blk = st.layers[static_cast<size_t>(l)];
+        run_adamw(blk.g_norm, blk.gg_norm, blk.mg_norm, blk.vg_norm, 0.0f);
+        run_adamw(blk.W_gate, blk.gW_gate, blk.mW_gate, blk.vW_gate, st.cfg.wd);
+        run_adamw(blk.W_up,   blk.gW_up,   blk.mW_up,   blk.vW_up,   st.cfg.wd);
+        run_adamw(blk.W_down, blk.gW_down, blk.mW_down, blk.vW_down, st.cfg.wd);
+    }
+    run_adamw(st.d_g_final, st.d_gg_final, st.d_mg_final, st.d_vg_final, 0.0f);
+    run_adamw(st.d_W_head,  st.d_gW_head,  st.d_mW_head,  st.d_vW_head,  st.cfg.wd);
+    run_adamw(st.d_b_head,  st.d_gb_head,  st.d_mb_head,  st.d_vb_head,  0.0f);
+}
+
+float LaercV2GpuTrainer::eval_streaming_loss(
+    int val_start, int val_end, int num_streams, int prime_steps, int eval_steps)
+{
+    auto& st = *impl_;
+    int span = (val_end - 1) - val_start;
+    if (span <= 2) return 0.0f;
+
+    int total_streams = std::max(1, std::min(num_streams, span / 8));
+    int per_stream    = span / total_streams;
+    int actual_prime  = std::min(prime_steps, std::max(0, per_stream - 2));
+    int actual_eval   = std::min(eval_steps, std::max(1, per_stream - actual_prime));
+
+    size_t smem = st.reservoir_smem_bytes();
+    double weighted_loss = 0.0;
+    int done_streams = 0;
+
+    while (done_streams < total_streams) {
+        int chunk = std::min(st.batch_size, total_streams - done_streams);
+        std::vector<int> h_cursors(static_cast<size_t>(chunk));
+        for (int i = 0; i < chunk; ++i) {
+            h_cursors[static_cast<size_t>(i)] = val_start + (done_streams + i) * per_stream;
+        }
+        st.d_ev_cursors.upload_async(h_cursors.data(), h_cursors.size(), st.stream);
+
+        std::vector<int32_t> h_neg1(static_cast<size_t>(chunk) * st.cfg.local_k, -1);
+        if (!h_neg1.empty()) {
+            st.d_ev_local_toks.upload_async(h_neg1.data(), h_neg1.size(), st.stream);
+        }
+        st.d_ev_local_emb.zero_async(st.stream);
+        st.d_ev_scales.zero_async(st.stream);
+        st.d_ev_prev_ctx.zero_async(st.stream);
+        st.d_ev_delta_S.zero_async(st.stream);
+
+        for (int p = 0; p < actual_prime; ++p) {
+            v2_reservoir_step_kernel<<<chunk, 256, smem, st.stream>>>(
+                st.d_ids.ptr, st.d_embed.ptr, st.d_P_k.ptr, st.d_P_v.ptr, st.d_alphas.ptr,
+                st.cfg.d_embed, st.cfg.local_k, st.cfg.num_scales, st.cfg.delta_dim, st.D_res,
+                st.cfg.delta_gamma, st.cfg.delta_eta,
+                val_start, val_end - 1, chunk,
+                st.d_ev_cursors.ptr, st.d_ev_local_toks.ptr, st.d_ev_local_emb.ptr,
+                st.d_ev_scales.ptr, st.d_ev_prev_ctx.ptr, st.d_ev_delta_S.ptr,
+                nullptr, nullptr);
+            CUDA_CHECK(cudaGetLastError());
+        }
+
+        st.d_eval_loss.zero_async(st.stream);
+        for (int e = 0; e < actual_eval; ++e) {
+            v2_reservoir_step_kernel<<<chunk, 256, smem, st.stream>>>(
+                st.d_ids.ptr, st.d_embed.ptr, st.d_P_k.ptr, st.d_P_v.ptr, st.d_alphas.ptr,
+                st.cfg.d_embed, st.cfg.local_k, st.cfg.num_scales, st.cfg.delta_dim, st.D_res,
+                st.cfg.delta_gamma, st.cfg.delta_eta,
+                val_start, val_end - 1, chunk,
+                st.d_ev_cursors.ptr, st.d_ev_local_toks.ptr, st.d_ev_local_emb.ptr,
+                st.d_ev_scales.ptr, st.d_ev_prev_ctx.ptr, st.d_ev_delta_S.ptr,
+                st.d_r_feat.ptr, st.d_targets.ptr);
+            CUDA_CHECK(cudaGetLastError());
+
+            st.forward_from_features_and_ce(chunk, st.d_eval_loss.ptr);
+        }
+
+        float chunk_sum = 0.0f;
+        CUDA_CHECK(cudaMemcpyAsync(&chunk_sum, st.d_eval_loss.ptr, sizeof(float),
+                                   cudaMemcpyDeviceToHost, st.stream));
+        CUDA_CHECK(cudaStreamSynchronize(st.stream));
+        // chunk_sum accumulated (mean over chunk) for each of actual_eval steps
+        weighted_loss += static_cast<double>(chunk_sum) * static_cast<double>(chunk);
+        done_streams += chunk;
+    }
+
+    return static_cast<float>(weighted_loss / static_cast<double>(total_streams * actual_eval));
+}
+
+float LaercV2GpuTrainer::fetch_and_reset_loss(int steps_accumulated) {
+    auto& st = *impl_;
+    float loss_sum = 0.0f;
+    CUDA_CHECK(cudaMemcpyAsync(&loss_sum, st.d_loss_accum.ptr, sizeof(float),
+                               cudaMemcpyDeviceToHost, st.stream));
+    st.d_loss_accum.zero_async(st.stream);
+    CUDA_CHECK(cudaStreamSynchronize(st.stream));
+    return (steps_accumulated > 0) ? (loss_sum / static_cast<float>(steps_accumulated)) : 0.0f;
+}
+
+void LaercV2GpuTrainer::download_weights(LAERCv2Model& model) const {
+    const auto& st = *impl_;
+    CUDA_CHECK(cudaStreamSynchronize(st.stream));
+    if (st.cfg.train_embed) {
+        st.d_embed.download(model.embed.data(), model.embed.size());
+    }
+    st.d_g_in.download(model.g_in.data(), model.g_in.size());
+    st.d_W_in.download(model.W_in.data(), model.W_in.size());
+    st.d_b_in.download(model.b_in.data(), model.b_in.size());
+    for (int l = 0; l < st.cfg.num_layers; ++l) {
+        const auto& g_blk = st.layers[static_cast<size_t>(l)];
+        auto& h_blk = model.layers[static_cast<size_t>(l)];
+        g_blk.g_norm.download(h_blk.g_norm.data(), h_blk.g_norm.size());
+        g_blk.W_gate.download(h_blk.W_gate.data(), h_blk.W_gate.size());
+        g_blk.W_up.download(h_blk.W_up.data(), h_blk.W_up.size());
+        g_blk.W_down.download(h_blk.W_down.data(), h_blk.W_down.size());
+    }
+    st.d_g_final.download(model.g_final.data(), model.g_final.size());
+    st.d_W_head.download(model.W_head.data(), model.W_head.size());
+    st.d_b_head.download(model.b_head.data(), model.b_head.size());
     model.t_adam = st.step;
 }
 

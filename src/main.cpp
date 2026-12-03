@@ -1,6 +1,7 @@
 #include "corpus.hpp"
 #include "cuda_backend.hpp"
 #include "laerc.hpp"
+#include "laerc_v2.hpp"
 #include "ngrc.hpp"
 #include "thread_pool.hpp"
 #include <algorithm>
@@ -49,6 +50,17 @@ static void usage(const char* prog) {
     printf("  --val-samples N  число позиций для оценки val_ppl (default 512)\n");
     printf("  --log-every N    периодичность логирования шагов (default 100)\n");
     printf("  --seed N         RNG seed (default 42)\n");
+    printf("\nMode LAERC v2 (BPTT-free Streaming Reservoir + Deep SwiGLU, флаг --v2):\n");
+    printf("  --v2             включить LAERC v2 (формат LAE3)\n");
+    printf("  --layers N       число SwiGLU-блоков (default 4)\n");
+    printf("  --d-hidden N     размерность скрытого состояния декодера (default 512)\n");
+    printf("  --d-ff N         промежуточная размерность SwiGLU (default 1024)\n");
+    printf("  --scales N       число масштабов leaky-резервуара (default 6)\n");
+    printf("  --delta-dim N    размерность ассоциативной Delta-памяти S (default 64, 0 = off)\n");
+    printf("  --delta-gamma F  затухание Delta-памяти (default 0.995)\n");
+    printf("  --delta-eta F    шаг записи Delta-памяти (default 0.5)\n");
+    printf("  --prime N        шагов прогрева резервуара (default 64)\n");
+    printf("  --freeze-embed   заморозить эмбеддинги после SVD (без локального обновления)\n");
 }
 
 template <typename SaveFn>
@@ -198,6 +210,127 @@ static void run_chat_loop(const BPETokenizer& tok, int k, PredictFn&& predict_fn
     }
 }
 
+static void run_v2_chat_loop(const LAERCv2Model& model, const BPETokenizer& tok, ThreadPool& pool) {
+    RNG rng(12345);
+    std::string line;
+    SamplingConfig sampling;
+    int gen_len = 80;
+    std::string stop_str;
+    std::vector<int32_t> history;
+
+    ReservoirState state;
+    state.init(model.cfg);
+    LAERCv2Model::SampleScratch scratch;
+    scratch.init(model.cfg);
+
+    printf("[chat] commands: /temp=X /topp=X /topk=N /rep=X /len=N /stop=STR|off /reset /quit\n");
+    printf("[chat] sampling: temp=%g top_p=%g top_k=%d rep=%g len=%d\n",
+           sampling.temperature, sampling.top_p, sampling.top_k, sampling.rep_penalty, gen_len);
+
+    while (true) {
+        printf("> ");
+        fflush(stdout);
+        if (!std::getline(std::cin, line)) break;
+        if (line.empty() || line == "/quit") break;
+        if (line == "/reset") {
+            state.reset();
+            history.clear();
+            printf("[chat] reservoir state & context reset\n");
+            continue;
+        }
+        if (line.rfind("/temp=", 0) == 0) {
+            sampling.temperature = std::stof(line.substr(6));
+            printf("[chat] temp=%g\n", sampling.temperature);
+            continue;
+        }
+        if (line.rfind("/topp=", 0) == 0) {
+            sampling.top_p = std::stof(line.substr(6));
+            printf("[chat] top_p=%g\n", sampling.top_p);
+            continue;
+        }
+        if (line.rfind("/topk=", 0) == 0) {
+            sampling.top_k = std::max(0, std::stoi(line.substr(6)));
+            printf("[chat] top_k=%d\n", sampling.top_k);
+            continue;
+        }
+        if (line.rfind("/rep=", 0) == 0) {
+            sampling.rep_penalty = std::max(1.0f, std::stof(line.substr(5)));
+            printf("[chat] rep_penalty=%g\n", sampling.rep_penalty);
+            continue;
+        }
+        if (line.rfind("/len=", 0) == 0) {
+            gen_len = std::max(1, std::stoi(line.substr(5)));
+            printf("[chat] len=%d\n", gen_len);
+            continue;
+        }
+        if (line.rfind("/stop=", 0) == 0) {
+            std::string arg = line.substr(6);
+            stop_str = (arg == "off") ? std::string() : unescape_stop(arg);
+            printf("[chat] stop=%s\n", stop_str.empty() ? "off" : arg.c_str());
+            continue;
+        }
+
+        auto prompt_ids = tok.encode(line);
+        if (prompt_ids.empty()) continue;
+
+        history.insert(history.end(), prompt_ids.begin(), prompt_ids.end());
+        for (size_t idx = 0; idx + 1 < prompt_ids.size(); ++idx) {
+            model.feed_token_only(prompt_ids[idx], state);
+        }
+
+        int32_t cur_tok = prompt_ids.back();
+        std::string generated;
+        size_t printed = 0;
+        bool hit_stop = false;
+
+        for (int step = 0; step < gen_len; ++step) {
+            int nxt = model.step_and_predict(cur_tok, state, scratch, sampling, &history, &rng, &pool);
+            history.push_back(nxt);
+            cur_tok = nxt;
+
+            generated += tok.decode(nxt);
+            if (!stop_str.empty()) {
+                size_t found = generated.find(stop_str);
+                if (found != std::string::npos) {
+                    if (found > printed) {
+                        fwrite(generated.data() + printed, 1, found - printed, stdout);
+                        printed = found;
+                    }
+                    hit_stop = true;
+                    break;
+                }
+                size_t safe = (generated.size() >= stop_str.size())
+                                  ? (generated.size() - stop_str.size() + 1)
+                                  : 0;
+                if (safe > printed) {
+                    fwrite(generated.data() + printed, 1, safe - printed, stdout);
+                    fflush(stdout);
+                    printed = safe;
+                }
+            } else {
+                if (generated.size() > printed) {
+                    fwrite(generated.data() + printed, 1, generated.size() - printed, stdout);
+                    fflush(stdout);
+                    printed = generated.size();
+                }
+            }
+        }
+        // Keep reservoir state synchronized with the last emitted token
+        model.feed_token_only(cur_tok, state);
+
+        if (!hit_stop && generated.size() > printed) {
+            fwrite(generated.data() + printed, 1, generated.size() - printed, stdout);
+        }
+        printf("\n");
+        fflush(stdout);
+
+        size_t max_hist = static_cast<size_t>(std::max(model.cfg.local_k * 4, sampling.rep_window * 2));
+        if (history.size() > max_hist) {
+            history.erase(history.begin(), history.end() - static_cast<ptrdiff_t>(max_hist));
+        }
+    }
+}
+
 static bool resolve_use_cuda(const std::string& device_mode) {
     if (device_mode == "cpu") return false;
     if (device_mode == "auto") return cuda::is_available();
@@ -255,11 +388,15 @@ static int run_main(int argc, char** argv) {
         int threads = 0;
         std::string device_mode = "auto";
         bool use_mlp = false;
+        bool use_v2 = false;
+        bool batch_set = false;
         LAERCConfig laerc_cfg;
+        LAERCv2Config v2_cfg;
         NGRCConfig ngrc_cfg;
         std::string out_path = "model.bin";
         int steps = 50000;
         int batch = 8;
+        int prime_steps = 64;
         int log_every = 100;
         int warmup_steps = 500;
         float min_lr = -1.0f;
@@ -276,25 +413,35 @@ static int run_main(int argc, char** argv) {
             };
             if      (opt == "--bpe-size")    bpe_size     = std::stoi(next());
             else if (opt == "--bpe-bytes")   bpe_bytes    = std::stoi(next());
-            else if (opt == "--k")           { ngrc_cfg.k = laerc_cfg.k = std::stoi(next()); }
+            else if (opt == "--k")           { int val = std::stoi(next()); ngrc_cfg.k = laerc_cfg.k = v2_cfg.local_k = val; }
             else if (opt == "--p")           { ngrc_cfg.p = laerc_cfg.p = std::stoi(next()); }
-            else if (opt == "--d")           { ngrc_cfg.d_model = laerc_cfg.d_model = std::stoi(next()); }
-            else if (opt == "--svd-window")  { ngrc_cfg.svd_window = laerc_cfg.svd_window = std::stoi(next()); }
-            else if (opt == "--svd-tokens")  { ngrc_cfg.svd_tokens = laerc_cfg.svd_tokens = std::stoi(next()); }
+            else if (opt == "--d")           { int val = std::stoi(next()); ngrc_cfg.d_model = laerc_cfg.d_model = v2_cfg.d_embed = val; }
+            else if (opt == "--svd-window")  { int val = std::stoi(next()); ngrc_cfg.svd_window = laerc_cfg.svd_window = v2_cfg.svd_window = val; }
+            else if (opt == "--svd-tokens")  { int val = std::stoi(next()); ngrc_cfg.svd_tokens = laerc_cfg.svd_tokens = v2_cfg.svd_tokens = val; }
             else if (opt == "--threads")     threads      = std::stoi(next());
             else if (opt == "--device")      device_mode  = next();
             else if (opt == "--beta")        ngrc_cfg.beta = std::stof(next());
             else if (opt == "--max-tokens")  max_tokens   = std::stoi(next());
             else if (opt == "--out")         out_path     = next();
             else if (opt == "--mlp")         use_mlp      = true;
+            else if (opt == "--v2")          use_v2       = true;
             else if (opt == "--mlp-hidden")  laerc_cfg.mlp_hidden = std::stoi(next());
-            else if (opt == "--lr")          laerc_cfg.lr = std::stof(next());
+            else if (opt == "--layers")      v2_cfg.num_layers = std::stoi(next());
+            else if (opt == "--d-hidden")    v2_cfg.d_hidden = std::stoi(next());
+            else if (opt == "--d-ff")        v2_cfg.d_ff = std::stoi(next());
+            else if (opt == "--scales")      v2_cfg.num_scales = std::stoi(next());
+            else if (opt == "--delta-dim")   v2_cfg.delta_dim = std::stoi(next());
+            else if (opt == "--delta-gamma") v2_cfg.delta_gamma = std::stof(next());
+            else if (opt == "--delta-eta")   v2_cfg.delta_eta = std::stof(next());
+            else if (opt == "--prime")       prime_steps = std::stoi(next());
+            else if (opt == "--freeze-embed") v2_cfg.train_embed = 0;
+            else if (opt == "--lr")          { float val = std::stof(next()); laerc_cfg.lr = v2_cfg.lr = val; }
             else if (opt == "--min-lr")      min_lr       = std::stof(next());
             else if (opt == "--warmup")      warmup_steps = std::stoi(next());
-            else if (opt == "--wd")          laerc_cfg.wd = std::stof(next());
-            else if (opt == "--clip")        laerc_cfg.clip_norm = std::stof(next());
+            else if (opt == "--wd")          { float val = std::stof(next()); laerc_cfg.wd = v2_cfg.wd = val; }
+            else if (opt == "--clip")        { float val = std::stof(next()); laerc_cfg.clip_norm = v2_cfg.clip_norm = val; }
             else if (opt == "--steps")       steps        = std::stoi(next());
-            else if (opt == "--batch")       batch        = std::stoi(next());
+            else if (opt == "--batch")       { batch = std::stoi(next()); batch_set = true; }
             else if (opt == "--val-split")   val_split    = std::stof(next());
             else if (opt == "--val-every")   val_every    = std::stoi(next());
             else if (opt == "--val-samples") val_samples  = std::stoi(next());
@@ -303,11 +450,14 @@ static int run_main(int argc, char** argv) {
             else throw std::runtime_error("unknown option " + opt);
         }
 
+        if (use_mlp && use_v2) throw std::runtime_error("cannot specify both --mlp and --v2");
+        if (use_v2 && !batch_set) batch = 32;
         if (batch <= 0) throw std::runtime_error("--batch must be > 0");
         if (steps <= 0) throw std::runtime_error("--steps must be > 0");
+        if (prime_steps < 0) throw std::runtime_error("--prime must be >= 0");
         if (log_every <= 0) throw std::runtime_error("--log-every must be > 0");
         if (val_split < 0.0f || val_split >= 0.5f) throw std::runtime_error("--val-split must be in [0, 0.5)");
-        if (min_lr < 0.0f) min_lr = laerc_cfg.lr * 0.05f;
+        if (min_lr < 0.0f) min_lr = (use_v2 ? v2_cfg.lr : laerc_cfg.lr) * 0.05f;
         warmup_steps = std::max(0, std::min(warmup_steps, steps / 2));
 
         bool use_cuda = resolve_use_cuda(device_mode);
@@ -319,6 +469,142 @@ static int run_main(int argc, char** argv) {
         BPETokenizer tok;
         std::vector<int32_t> ids;
         load_corpus_auto(data_path, bpe_size, bpe_bytes, pool, tok, ids);
+
+        if (use_v2) {
+            if (v2_cfg.d_embed <= 0 || v2_cfg.local_k < 0 || v2_cfg.num_scales < 0 ||
+                v2_cfg.delta_dim < 0 || v2_cfg.d_hidden <= 0 || v2_cfg.d_ff <= 0 ||
+                v2_cfg.num_layers < 0 || v2_cfg.res_dim() <= 0) {
+                throw std::runtime_error("invalid LAERC v2 architecture parameters");
+            }
+            v2_cfg.vocab_size = tok.vocab_size();
+            int total_tokens = static_cast<int>(ids.size());
+            int train_tokens = total_tokens;
+            int val_start = 0;
+            int val_end = 0;
+
+            if (val_split > 0.0f && total_tokens >= 200) {
+                int split_idx = static_cast<int>(static_cast<double>(total_tokens) * (1.0 - val_split));
+                if (split_idx > 64 && (total_tokens - split_idx) > 32) {
+                    train_tokens = split_idx;
+                    val_start = split_idx;
+                    val_end = total_tokens;
+                }
+            }
+
+            int train_start = 0;
+            int train_end = train_tokens - 1;
+            if (train_end - train_start < 4) {
+                throw std::runtime_error("corpus too short for LAERC v2 streaming training");
+            }
+
+            int svd_limit = (v2_cfg.svd_tokens > 0)
+                                ? std::min(v2_cfg.svd_tokens, train_tokens)
+                                : train_tokens;
+
+            LAERCv2Model model;
+            model.cfg = v2_cfg;
+            model.init_embed_svd(ids, svd_limit, pool, use_cuda);
+            RNG rng(seed);
+            model.init_weights(rng);
+
+            size_t params = model.param_count();
+            double fp32_mb = static_cast<double>(params * sizeof(float)) / (1024.0 * 1024.0);
+            printf("[laerc-v2] D_res=%d (k=%d, scales=%d, delta=%d), layers=%d, hidden=%d, ff=%d, embed_upd=%s\n",
+                   model.res_dim(), v2_cfg.local_k, v2_cfg.num_scales, v2_cfg.delta_dim,
+                   v2_cfg.num_layers, v2_cfg.d_hidden, v2_cfg.d_ff,
+                   v2_cfg.train_embed ? "on" : "frozen");
+            printf("[laerc-v2] params=%.2fM (~%.1f MB fp32), steps=%d, batch=%d, prime=%d, lr=%g->%g (warmup=%d), train_tok=%d, val_tok=%d\n",
+                   static_cast<double>(params) / 1e6, fp32_mb,
+                   steps, batch, prime_steps, v2_cfg.lr, min_lr, warmup_steps,
+                   train_tokens, (val_end > val_start) ? (val_end - val_start) : 0);
+            fflush(stdout);
+
+            int val_streams = std::max(1, std::min(batch, 16));
+            int val_eval_steps = std::max(1, val_samples / val_streams);
+
+            double ema_loss = 0.0;
+            float best_val_loss = 1e30f;
+            auto t_train0 = std::chrono::steady_clock::now();
+
+            if (use_cuda) {
+                cuda::LaercV2GpuTrainer trainer(model, ids, train_start, train_end, batch, seed);
+                if (prime_steps > 0) trainer.prime_reservoirs(prime_steps);
+                int steps_since_log = 0;
+
+                for (int step = 1; step <= steps; ++step) {
+                    float cur_lr = cosine_lr_schedule(step, steps, v2_cfg.lr, min_lr, warmup_steps);
+                    trainer.train_step(cur_lr);
+                    steps_since_log++;
+
+                    if (step % log_every == 0 || step == 1 || step == steps) {
+                        float avg_loss = trainer.fetch_and_reset_loss(steps_since_log);
+                        steps_since_log = 0;
+                        ema_loss = (step == 1) ? static_cast<double>(avg_loss)
+                                               : (0.9 * ema_loss + 0.1 * static_cast<double>(avg_loss));
+                        double elapsed = std::chrono::duration<double>(
+                            std::chrono::steady_clock::now() - t_train0).count();
+                        double steps_per_sec = (elapsed > 0.0) ? (step / elapsed) : 0.0;
+                        printf("[laerc-v2-gpu] step %6d  lr %.2e  loss %.4f  ema %.4f  ppl %.2f  (%.1f steps/s)\n",
+                               step, cur_lr, avg_loss, ema_loss, std::exp(ema_loss), steps_per_sec);
+                        fflush(stdout);
+                    }
+                    if (val_end > val_start && val_every > 0 &&
+                        (step % val_every == 0 || step == steps)) {
+                        float val_loss = trainer.eval_streaming_loss(
+                            val_start, val_end, val_streams, prime_steps, val_eval_steps);
+                        bool is_best = val_loss < best_val_loss;
+                        if (is_best) best_val_loss = val_loss;
+                        printf("[laerc-v2-gpu] step %6d  VAL loss %.4f  VAL ppl %.2f%s\n",
+                               step, val_loss, std::exp(val_loss), is_best ? "  *best*" : "");
+                        fflush(stdout);
+                    }
+                    if (step % 5000 == 0 && step < steps) {
+                        trainer.download_weights(model);
+                        save_atomic(out_path, [&](FILE* f) { model.save(f, tok); });
+                        printf("[laerc-v2-gpu] checkpoint saved -> %s\n", out_path.c_str());
+                    }
+                }
+                trainer.download_weights(model);
+            } else {
+                LAERCv2Model::CpuTrainerWorkspace ws;
+                ws.init(v2_cfg, pool.num_threads(), batch, train_start, train_end, seed);
+                if (prime_steps > 0) model.prime_reservoirs(ids, ws, prime_steps, pool);
+
+                for (int step = 1; step <= steps; ++step) {
+                    float cur_lr = cosine_lr_schedule(step, steps, v2_cfg.lr, min_lr, warmup_steps);
+                    float loss = model.train_step_streaming(ids, ws, pool, cur_lr);
+                    ema_loss = (step == 1) ? static_cast<double>(loss)
+                                           : (0.98 * ema_loss + 0.02 * static_cast<double>(loss));
+
+                    if (step % log_every == 0 || step == 1 || step == steps) {
+                        double elapsed = std::chrono::duration<double>(
+                            std::chrono::steady_clock::now() - t_train0).count();
+                        double steps_per_sec = (elapsed > 0.0) ? (step / elapsed) : 0.0;
+                        printf("[laerc-v2] step %6d  lr %.2e  loss %.4f  ema %.4f  ppl %.2f  (%.1f steps/s)\n",
+                               step, cur_lr, loss, ema_loss, std::exp(ema_loss), steps_per_sec);
+                        fflush(stdout);
+                    }
+                    if (val_end > val_start && val_every > 0 &&
+                        (step % val_every == 0 || step == steps)) {
+                        float val_loss = model.eval_streaming_loss(
+                            ids, val_start, val_end, val_streams, prime_steps, val_eval_steps, pool);
+                        bool is_best = val_loss < best_val_loss;
+                        if (is_best) best_val_loss = val_loss;
+                        printf("[laerc-v2] step %6d  VAL loss %.4f  VAL ppl %.2f%s\n",
+                               step, val_loss, std::exp(val_loss), is_best ? "  *best*" : "");
+                        fflush(stdout);
+                    }
+                    if (step % 5000 == 0 && step < steps) {
+                        save_atomic(out_path, [&](FILE* f) { model.save(f, tok); });
+                        printf("[laerc-v2] checkpoint saved -> %s\n", out_path.c_str());
+                    }
+                }
+            }
+
+            save_atomic(out_path, [&](FILE* f) { model.save(f, tok); });
+            printf("[main] saved LAERC v2 model -> %s\n", out_path.c_str());
+            return 0;
+        }
 
         if (use_mlp) {
             laerc_cfg.vocab_size = tok.vocab_size();
@@ -482,7 +768,17 @@ static int run_main(int argc, char** argv) {
         if (fseeko(guard.get(), 0, SEEK_SET) != 0) throw std::runtime_error("fseeko failed");
 
         BPETokenizer tok;
-        if (memcmp(magic, "LAE2", 4) == 0) {
+        if (memcmp(magic, "LAE3", 4) == 0) {
+            LAERCv2Model model;
+            LAERCv2Model::load(guard.get(), model, tok);
+            guard.close();
+            printf("[chat] format: LAERC v2 (LAE3), vocab=%d d=%d k=%d scales=%d delta=%d D_res=%d layers=%d hidden=%d ff=%d params=%.2fM threads=%d\n",
+                   model.cfg.vocab_size, model.cfg.d_embed, model.cfg.local_k, model.cfg.num_scales,
+                   model.cfg.delta_dim, model.res_dim(), model.cfg.num_layers, model.cfg.d_hidden,
+                   model.cfg.d_ff, static_cast<double>(model.param_count()) / 1e6, pool.num_threads());
+            run_v2_chat_loop(model, tok, pool);
+            return 0;
+        } else if (memcmp(magic, "LAE2", 4) == 0) {
             LAERCModel model;
             LAERCModel::load(guard.get(), model, tok);
             guard.close();
@@ -531,6 +827,16 @@ static int run_main(int argc, char** argv) {
             TokenCorpusHeader hdr = inspect_token_corpus(path);
             printf("format: Tokenized Corpus (TOK1), size: %.2f MB\n", mb);
             printf("vocab=%d tokens=%lld\n", hdr.vocab_size, static_cast<long long>(hdr.num_tokens));
+        } else if (memcmp(magic, "LAE3", 4) == 0) {
+            LAERCv2Model model;
+            BPETokenizer tok;
+            LAERCv2Model::load(guard.get(), model, tok);
+            printf("format: LAERC v2 (LAE3), size: %.2f MB, params: %.2fM\n",
+                   mb, static_cast<double>(model.param_count()) / 1e6);
+            printf("vocab=%d d_embed=%d local_k=%d scales=%d delta_dim=%d D_res=%d layers=%d d_hidden=%d d_ff=%d train_embed=%d\n",
+                   model.cfg.vocab_size, model.cfg.d_embed, model.cfg.local_k, model.cfg.num_scales,
+                   model.cfg.delta_dim, model.res_dim(), model.cfg.num_layers, model.cfg.d_hidden,
+                   model.cfg.d_ff, model.cfg.train_embed);
         } else if (memcmp(magic, "LAE2", 4) == 0) {
             LAERCModel model;
             BPETokenizer tok;
