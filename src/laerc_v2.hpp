@@ -95,9 +95,10 @@ struct ReservoirState {
     std::vector<float>   delta_S;    // [delta_dim x delta_dim]
 
     // Tiny scratch vectors to avoid per-step heap allocations
-    std::vector<float>   tmp_k;      // [delta_dim]
+    std::vector<float>   tmp_k;      // [delta_dim] (holds q_hat after step)
     std::vector<float>   tmp_v;      // [delta_dim]
     std::vector<float>   tmp_ctx;    // [d_embed]
+    float                last_q_norm = 0.0f;
 
     void init(const LAERCv2Config& cfg) {
         d_embed    = cfg.d_embed;
@@ -122,6 +123,7 @@ struct ReservoirState {
         std::fill(scales.begin(), scales.end(), 0.0f);
         std::fill(prev_ctx.begin(), prev_ctx.end(), 0.0f);
         std::fill(delta_S.begin(), delta_S.end(), 0.0f);
+        last_q_norm = 0.0f;
     }
 
     // Advances O(1) reservoir state by one token and writes feature vector out_r [D_res].
@@ -232,6 +234,7 @@ struct ReservoirState {
                 norm_sq += qv * qv;
             }
             float norm_q = std::sqrt(norm_sq);
+            last_q_norm = norm_q;
             if (norm_q > 1e-6f) {
                 float inv_nq = 1.0f / norm_q;
                 for (int row = 0; row < ds; ++row) tmp_k[static_cast<size_t>(row)] *= inv_nq;
@@ -277,6 +280,8 @@ struct LAERCv2Model {
         std::vector<float> dup;        // [d_ff]
         std::vector<float> dr_norm;    // [D_res]
         std::vector<float> dr;         // [D_res]
+        std::vector<float> dq_hat;     // [delta_dim]
+        std::vector<float> dq;         // [delta_dim]
 
         void init(const LAERCv2Config& cfg) {
             int D = cfg.res_dim();
@@ -308,11 +313,14 @@ struct LAERCv2Model {
             dup.resize(static_cast<size_t>(F));
             dr_norm.resize(static_cast<size_t>(D));
             dr.resize(static_cast<size_t>(D));
+            dq_hat.resize(static_cast<size_t>(cfg.delta_dim));
+            dq.resize(static_cast<size_t>(cfg.delta_dim));
         }
     };
 
     struct GradBundle {
         std::vector<float> g_embed;
+        std::vector<float> gP_k;
         std::vector<float> gg_in, gW_in, gb_in;
         std::vector<SwiGLUBlockGrads> layers;
         std::vector<float> gg_final, gW_head, gb_head;
@@ -325,6 +333,7 @@ struct LAERCv2Model {
             int V = cfg.vocab_size;
 
             g_embed.assign(cfg.train_embed ? static_cast<size_t>(V) * cfg.d_embed : 0, 0.0f);
+            gP_k.assign(static_cast<size_t>(cfg.delta_dim) * cfg.d_embed, 0.0f);
             gg_in.assign(static_cast<size_t>(D), 0.0f);
             gW_in.assign(static_cast<size_t>(H) * D, 0.0f);
             gb_in.assign(static_cast<size_t>(H), 0.0f);
@@ -337,6 +346,7 @@ struct LAERCv2Model {
 
         void zero() {
             std::fill(g_embed.begin(), g_embed.end(), 0.0f);
+            std::fill(gP_k.begin(), gP_k.end(), 0.0f);
             std::fill(gg_in.begin(), gg_in.end(), 0.0f);
             std::fill(gW_in.begin(), gW_in.end(), 0.0f);
             std::fill(gb_in.begin(), gb_in.end(), 0.0f);
@@ -401,6 +411,7 @@ struct LAERCv2Model {
 
     // Optimizer moments
     std::vector<float> m_embed, v_embed;
+    std::vector<float> mP_k, vP_k;
     std::vector<float> mg_in, vg_in, mW_in, vW_in, mb_in, vb_in;
     std::vector<float> mg_final, vg_final, mW_head, vW_head, mb_head, vb_head;
     int64_t t_adam = 0;
@@ -499,6 +510,7 @@ struct LAERCv2Model {
     void reset_optimizer() {
         size_t emb_sz = cfg.train_embed ? embed.size() : 0;
         m_embed.assign(emb_sz, 0.0f); v_embed.assign(emb_sz, 0.0f);
+        mP_k.assign(P_k.size(), 0.0f); vP_k.assign(P_k.size(), 0.0f);
         mg_in.assign(g_in.size(), 0.0f); vg_in.assign(g_in.size(), 0.0f);
         mW_in.assign(W_in.size(), 0.0f); vW_in.assign(W_in.size(), 0.0f);
         mb_in.assign(b_in.size(), 0.0f); vb_in.assign(b_in.size(), 0.0f);
@@ -598,7 +610,7 @@ struct LAERCv2Model {
 
     void backward_sample(
         SampleScratch& sc,
-        const int32_t* local_toks,
+        const ReservoirState* state,
         GradBundle& gr) const
     {
         int D = cfg.res_dim();
@@ -695,14 +707,46 @@ struct LAERCv2Model {
             sc.dr.data(), gr.gg_in.data(), D);
 
         // Local BPTT-free embedding update from local NGRC window delays [0 .. k-1]
-        if (cfg.train_embed && local_toks) {
+        if (cfg.train_embed && state && !state->local_toks.empty()) {
             int d = cfg.d_embed;
             for (int delay = 0; delay < cfg.local_k; ++delay) {
-                int32_t tok = local_toks[delay];
+                int32_t tok = state->local_toks[static_cast<size_t>(delay)];
                 if (tok < 0 || tok >= V) continue;
                 float* ge = &gr.g_embed[static_cast<size_t>(tok) * d];
                 const float* dr_slice = &sc.dr[static_cast<size_t>(delay) * d];
                 for (int dim = 0; dim < d; ++dim) ge[dim] += dr_slice[dim];
+            }
+        }
+
+        // Instantaneous BPTT-free query projection gradient for P_k (delta_readout = S * norm(P_k * tmp_ctx))
+        if (cfg.delta_dim > 0 && state && state->last_q_norm > 1e-6f) {
+            int ds = cfg.delta_dim;
+            int d  = cfg.d_embed;
+            size_t delta_off = static_cast<size_t>(cfg.local_k + cfg.num_scales) * d;
+            const float* dr_delta = &sc.dr[delta_off];
+            const float* q_hat    = state->tmp_k.data();
+            const float* ctx      = state->tmp_ctx.data();
+
+            std::fill(sc.dq_hat.begin(), sc.dq_hat.end(), 0.0f);
+            for (int row = 0; row < ds; ++row) {
+                float dr_val = dr_delta[row];
+                const float* s_row = &state->delta_S[static_cast<size_t>(row) * ds];
+                for (int col = 0; col < ds; ++col) {
+                    sc.dq_hat[static_cast<size_t>(col)] += s_row[col] * dr_val;
+                }
+            }
+            double dot_val = 0.0;
+            for (int col = 0; col < ds; ++col) {
+                dot_val += static_cast<double>(sc.dq_hat[static_cast<size_t>(col)]) * q_hat[col];
+            }
+            float inv_nq = 1.0f / state->last_q_norm;
+            float dot_f  = static_cast<float>(dot_val);
+            for (int row = 0; row < ds; ++row) {
+                float dq_val = (sc.dq_hat[static_cast<size_t>(row)] - q_hat[row] * dot_f) * inv_nq;
+                float* gpk_row = &gr.gP_k[static_cast<size_t>(row) * d];
+                for (int dim = 0; dim < d; ++dim) {
+                    gpk_row[dim] += dq_val * ctx[dim];
+                }
             }
         }
     }
@@ -731,10 +775,12 @@ struct LAERCv2Model {
         const std::vector<int32_t>& ids,
         CpuTrainerWorkspace& ws,
         ThreadPool& pool,
-        float lr_override = -1.0f)
+        float lr_override = -1.0f,
+        int grad_accum = 1)
     {
         int batch_size = static_cast<int>(ws.streams.size());
         if (batch_size <= 0) return 0.0f;
+        int accum_steps = std::max(1, grad_accum);
         float lr = (lr_override > 0.0f) ? lr_override : cfg.lr;
         int V = cfg.vocab_size;
 
@@ -748,40 +794,42 @@ struct LAERCv2Model {
             gr.zero();
             double local_loss = 0.0;
 
-            for (int64_t b_idx = b_begin; b_idx < b_end; ++b_idx) {
-                auto& st = ws.streams[static_cast<size_t>(b_idx)];
-                int& pos = ws.cursors[static_cast<size_t>(b_idx)];
-                if (pos >= ws.end_limit) {
-                    st.reset();
-                    pos = ws.start_limit;
+            for (int acc = 0; acc < accum_steps; ++acc) {
+                for (int64_t b_idx = b_begin; b_idx < b_end; ++b_idx) {
+                    auto& st = ws.streams[static_cast<size_t>(b_idx)];
+                    int& pos = ws.cursors[static_cast<size_t>(b_idx)];
+                    if (pos >= ws.end_limit) {
+                        st.reset();
+                        pos = ws.start_limit;
+                    }
+                    int32_t tok    = ids[static_cast<size_t>(pos)];
+                    int32_t target = ids[static_cast<size_t>(pos + 1)];
+                    pos++;
+
+                    st.step(tok, embed.data(), P_k.data(), P_v.data(),
+                            alphas.data(), cfg.delta_gamma, cfg.delta_eta, sc.r_feat.data());
+
+                    forward_sample(sc);
+
+                    float max_lg = sc.logits[0];
+                    for (int v = 1; v < V; ++v) {
+                        if (sc.logits[static_cast<size_t>(v)] > max_lg) max_lg = sc.logits[static_cast<size_t>(v)];
+                    }
+                    double sum_exp = 0.0;
+                    for (int v = 0; v < V; ++v) {
+                        float ex = std::exp(sc.logits[static_cast<size_t>(v)] - max_lg);
+                        sc.dlogits[static_cast<size_t>(v)] = ex;
+                        sum_exp += static_cast<double>(ex);
+                    }
+                    double log_z = static_cast<double>(max_lg) + std::log(sum_exp);
+                    local_loss += log_z - static_cast<double>(sc.logits[static_cast<size_t>(target)]);
+
+                    float inv_sum = static_cast<float>(1.0 / sum_exp);
+                    for (int v = 0; v < V; ++v) sc.dlogits[static_cast<size_t>(v)] *= inv_sum;
+                    sc.dlogits[static_cast<size_t>(target)] -= 1.0f;
+
+                    backward_sample(sc, &st, gr);
                 }
-                int32_t tok    = ids[static_cast<size_t>(pos)];
-                int32_t target = ids[static_cast<size_t>(pos + 1)];
-                pos++;
-
-                st.step(tok, embed.data(), P_k.data(), P_v.data(),
-                        alphas.data(), cfg.delta_gamma, cfg.delta_eta, sc.r_feat.data());
-
-                forward_sample(sc);
-
-                float max_lg = sc.logits[0];
-                for (int v = 1; v < V; ++v) {
-                    if (sc.logits[static_cast<size_t>(v)] > max_lg) max_lg = sc.logits[static_cast<size_t>(v)];
-                }
-                double sum_exp = 0.0;
-                for (int v = 0; v < V; ++v) {
-                    float ex = std::exp(sc.logits[static_cast<size_t>(v)] - max_lg);
-                    sc.dlogits[static_cast<size_t>(v)] = ex;
-                    sum_exp += static_cast<double>(ex);
-                }
-                double log_z = static_cast<double>(max_lg) + std::log(sum_exp);
-                local_loss += log_z - static_cast<double>(sc.logits[static_cast<size_t>(target)]);
-
-                float inv_sum = static_cast<float>(1.0 / sum_exp);
-                for (int v = 0; v < V; ++v) sc.dlogits[static_cast<size_t>(v)] *= inv_sum;
-                sc.dlogits[static_cast<size_t>(target)] -= 1.0f;
-
-                backward_sample(sc, st.local_toks.data(), gr);
             }
             worker_loss[static_cast<size_t>(tid)] = local_loss;
         }, 1);
@@ -789,7 +837,8 @@ struct LAERCv2Model {
         double loss_sum = 0.0;
         for (double val : worker_loss) loss_sum += val;
 
-        float inv_b = 1.0f / static_cast<float>(batch_size);
+        int64_t total_samples = static_cast<int64_t>(batch_size) * accum_steps;
+        float inv_b = 1.0f / static_cast<float>(total_samples);
         GradBundle& master = ws.grads[0];
 
         auto reduce_vec = [&](auto getter) -> double {
@@ -829,6 +878,9 @@ struct LAERCv2Model {
         double grad_sq = 0.0;
         if (cfg.train_embed) {
             grad_sq += reduce_vec([](GradBundle& g) -> std::vector<float>& { return g.g_embed; });
+        }
+        if (cfg.delta_dim > 0) {
+            grad_sq += reduce_vec([](GradBundle& g) -> std::vector<float>& { return g.gP_k; });
         }
         grad_sq += reduce_vec([](GradBundle& g) -> std::vector<float>& { return g.gg_in; });
         grad_sq += reduce_vec([](GradBundle& g) -> std::vector<float>& { return g.gW_in; });
@@ -876,6 +928,7 @@ struct LAERCv2Model {
         };
 
         if (cfg.train_embed) adamw(embed, master.g_embed, m_embed, v_embed, cfg.wd);
+        if (cfg.delta_dim > 0) adamw(P_k, master.gP_k, mP_k, vP_k, cfg.wd);
         adamw(g_in, master.gg_in, mg_in, vg_in, 0.0f);
         adamw(W_in, master.gW_in, mW_in, vW_in, cfg.wd);
         adamw(b_in, master.gb_in, mb_in, vb_in, 0.0f);
@@ -891,7 +944,7 @@ struct LAERCv2Model {
         adamw(W_head,  master.gW_head,  mW_head,  vW_head,  cfg.wd);
         adamw(b_head,  master.gb_head,  mb_head,  vb_head,  0.0f);
 
-        return static_cast<float>(loss_sum / static_cast<double>(batch_size));
+        return static_cast<float>(loss_sum / static_cast<double>(total_samples));
     }
 
     float eval_streaming_loss(

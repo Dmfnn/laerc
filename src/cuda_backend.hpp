@@ -13,6 +13,7 @@ struct LAERCv2Model;
 namespace cuda {
 
 bool is_available();
+int device_count();
 std::string device_summary();
 
 void truncated_svd_power_gpu(
@@ -50,12 +51,15 @@ public:
         const LAERCv2Model& model,
         const std::vector<int32_t>& ids,
         int train_start, int train_end,
-        int batch_size, uint64_t seed);
+        int batch_size, uint64_t seed,
+        int requested_gpus = 0,
+        int grad_accum = 1);
     ~LaercV2GpuTrainer();
 
     LaercV2GpuTrainer(const LaercV2GpuTrainer&) = delete;
     LaercV2GpuTrainer& operator=(const LaercV2GpuTrainer&) = delete;
 
+    int num_gpus() const;
     void prime_reservoirs(int prime_steps);
     void train_step(float lr);
     float eval_streaming_loss(int val_start, int val_end, int num_streams, int prime_steps, int eval_steps);
@@ -70,6 +74,8 @@ private:
 #ifndef NGRC_USE_CUDA
 
 inline bool is_available() { return false; }
+
+inline int device_count() { return 0; }
 
 inline std::string device_summary() { return "CUDA disabled (CPU build)"; }
 
@@ -115,12 +121,14 @@ inline void LaercGpuTrainer::download_weights(LAERCModel&) const {
 struct LaercV2GpuTrainer::Impl {};
 
 inline LaercV2GpuTrainer::LaercV2GpuTrainer(
-    const LAERCv2Model&, const std::vector<int32_t>&, int, int, int, uint64_t)
+    const LAERCv2Model&, const std::vector<int32_t>&, int, int, int, uint64_t, int, int)
 {
     throw std::runtime_error("CUDA support is not compiled in (rebuild with make USE_CUDA=1)");
 }
 
 inline LaercV2GpuTrainer::~LaercV2GpuTrainer() = default;
+
+inline int LaercV2GpuTrainer::num_gpus() const { return 0; }
 
 inline void LaercV2GpuTrainer::prime_reservoirs(int) {
     throw std::runtime_error("CUDA support is not compiled in");

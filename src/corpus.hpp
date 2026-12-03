@@ -251,4 +251,60 @@ inline void load_corpus_auto(
            ids.size(), sec, pool.num_threads());
 }
 
+
+// Loads TOK1 (verifying tokenizer compatibility) or encodes a plain text file with an existing tokenizer.
+inline void load_corpus_with_tokenizer(
+    const std::string& path,
+    const BPETokenizer& existing_tok,
+    ThreadPool& pool,
+    std::vector<int32_t>& ids)
+{
+    if (is_tokenized_file(path)) {
+        BPETokenizer file_tok;
+        load_token_corpus(path, file_tok, ids);
+        bool match = (file_tok.vocab_size() == existing_tok.vocab_size()) &&
+                     (file_tok.merges == existing_tok.merges);
+        if (!match) {
+            throw std::runtime_error(
+                "TOK1 tokenizer does not match checkpoint tokenizer; pass raw .txt file directly to encode with checkpoint's BPE");
+        }
+        return;
+    }
+
+    FileGuard in_guard(fopen(path.c_str(), "rb"));
+    if (!in_guard) throw std::runtime_error("cannot open " + path);
+    int64_t total_bytes = file_size_bytes(in_guard.get());
+    printf("[corpus] text input (using checkpoint BPE, vocab=%d): %s (%.2f MB)\n",
+           existing_tok.vocab_size(), path.c_str(),
+           static_cast<double>(total_bytes) / (1024.0 * 1024.0));
+
+    auto t0 = std::chrono::steady_clock::now();
+    ids.clear();
+    ids.reserve(static_cast<size_t>(total_bytes / 3 + 1024));
+
+    constexpr size_t CHUNK_BYTES = 2 * 1024 * 1024;
+    int batch_chunks = std::max(1, pool.num_threads());
+    std::string carry;
+
+    while (true) {
+        auto chunks = read_chunk_batch(in_guard.get(), carry, batch_chunks, CHUNK_BYTES);
+        if (chunks.empty()) break;
+
+        int n_chunks = static_cast<int>(chunks.size());
+        std::vector<std::vector<int32_t>> encoded(static_cast<size_t>(n_chunks));
+        pool.parallel_for(0, n_chunks, [&](int64_t idx) {
+            encoded[static_cast<size_t>(idx)] = existing_tok.encode(chunks[static_cast<size_t>(idx)]);
+        }, 1);
+
+        for (int idx = 0; idx < n_chunks; ++idx) {
+            const auto& part = encoded[static_cast<size_t>(idx)];
+            ids.insert(ids.end(), part.begin(), part.end());
+        }
+    }
+
+    double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    printf("[corpus] encoded with checkpoint BPE: %zu tokens (%.2fs, threads=%d)\n",
+           ids.size(), sec, pool.num_threads());
+}
+
 } // namespace ngrc
