@@ -71,7 +71,7 @@ struct LAERCModel {
     std::vector<float> embed;
     int D_phi = 0;
 
-    // Trainable MLP weights stored row-major for unit-stride SIMD dot products:
+    // Trainable MLP weights stored row-major:
     // W1: [H x D_phi], b1: [H]
     // W2: [V x H],     b2: [V]
     std::vector<float> W1, b1;
@@ -86,7 +86,10 @@ struct LAERCModel {
         return ngrc_feature_dim(cfg.d_model, cfg.k, cfg.p);
     }
 
-    void init_embed_svd(const std::vector<int32_t>& ids, int max_tokens, ThreadPool& pool, bool use_cuda = false) {
+    void init_embed_svd(
+        const std::vector<int32_t>& ids, int max_tokens,
+        ThreadPool& pool, bool use_cuda = false)
+    {
         embed = compute_ppmi_svd_embeddings(
             ids, cfg.vocab_size, cfg.d_model, cfg.svd_window, max_tokens, "laerc", pool, use_cuda);
     }
@@ -190,12 +193,11 @@ struct LAERCModel {
     void adam_update_parallel(
         std::vector<float>& param, const std::vector<float>& grad,
         std::vector<float>& m, std::vector<float>& v,
-        int64_t step, float grad_scale, float wd, ThreadPool& pool)
+        int64_t step, float lr, float grad_scale, float wd, ThreadPool& pool)
     {
         float b1 = cfg.beta1;
         float b2 = cfg.beta2;
         float eps = cfg.eps;
-        float lr = cfg.lr;
         float bc1 = 1.0f - std::pow(b1, static_cast<float>(step));
         float bc2 = 1.0f - std::pow(b2, static_cast<float>(step));
         float inv_bc1 = 1.0f / bc1;
@@ -223,14 +225,60 @@ struct LAERCModel {
         }
     }
 
+    float eval_loss(
+        const std::vector<int32_t>& ids,
+        const std::vector<int>& positions,
+        BatchWorkspace& ws,
+        ThreadPool& pool) const
+    {
+        int count = static_cast<int>(positions.size());
+        if (count <= 0) return 0.0f;
+
+        int V = cfg.vocab_size;
+        int active = std::min(count, static_cast<int>(ws.workers.size()));
+        active = std::min(active, pool.num_threads());
+        std::vector<double> worker_loss(static_cast<size_t>(active), 0.0);
+
+        pool.parallel_chunks(0, count, [&](int tid, int64_t beg, int64_t end) {
+            WorkerScratch& sc = ws.workers[static_cast<size_t>(tid)];
+            double local_loss = 0.0;
+            for (int64_t idx = beg; idx < end; ++idx) {
+                int pos = positions[static_cast<size_t>(idx)];
+                build_features(ids.data(), pos, sc.feat.data());
+                int target = ids[static_cast<size_t>(pos + 1)];
+                forward(sc.feat.data(), sc.h1_pre.data(), sc.h1_act.data(), sc.logits.data());
+
+                float max_logit = sc.logits[0];
+                for (int tok = 1; tok < V; ++tok) {
+                    if (sc.logits[static_cast<size_t>(tok)] > max_logit) {
+                        max_logit = sc.logits[static_cast<size_t>(tok)];
+                    }
+                }
+                double sum_exp = 0.0;
+                for (int tok = 0; tok < V; ++tok) {
+                    sum_exp += static_cast<double>(std::exp(sc.logits[static_cast<size_t>(tok)] - max_logit));
+                }
+                double log_z = static_cast<double>(max_logit) + std::log(sum_exp);
+                local_loss += log_z - static_cast<double>(sc.logits[static_cast<size_t>(target)]);
+            }
+            worker_loss[static_cast<size_t>(tid)] = local_loss;
+        }, 1);
+
+        double total = 0.0;
+        for (double val : worker_loss) total += val;
+        return static_cast<float>(total / static_cast<double>(count));
+    }
+
     float train_batch(
         const std::vector<int32_t>& ids,
         const std::vector<int>& positions,
         BatchWorkspace& ws,
-        ThreadPool& pool)
+        ThreadPool& pool,
+        float lr_override = -1.0f)
     {
         int batch_size = static_cast<int>(positions.size());
         if (batch_size <= 0) return 0.0f;
+        float lr = (lr_override > 0.0f) ? lr_override : cfg.lr;
 
         int V = cfg.vocab_size;
         int active_workers = std::min(batch_size, static_cast<int>(ws.workers.size()));
@@ -250,7 +298,6 @@ struct LAERCModel {
 
                 forward(sc.feat.data(), sc.h1_pre.data(), sc.h1_act.data(), sc.logits.data());
 
-                // Numerically stable log-sum-exp cross-entropy
                 float max_logit = sc.logits[0];
                 for (int tok = 1; tok < V; ++tok) {
                     if (sc.logits[static_cast<size_t>(tok)] > max_logit) {
@@ -281,7 +328,6 @@ struct LAERCModel {
         double loss_sum = 0.0;
         for (double val : worker_loss) loss_sum += val;
 
-        // Reduce per-worker gradients into worker 0, scale by 1/B, and accumulate global L2 norm
         float inv_batch = 1.0f / static_cast<float>(batch_size);
         WorkerScratch& master = ws.workers[0];
 
@@ -335,15 +381,21 @@ struct LAERCModel {
         }
 
         t_adam++;
-        adam_update_parallel(W1, master.gW1, mW1, vW1, t_adam, clip_scale, cfg.wd, pool);
-        adam_update_parallel(b1, master.gb1, mb1, vb1, t_adam, clip_scale, 0.0f, pool);
-        adam_update_parallel(W2, master.gW2, mW2, vW2, t_adam, clip_scale, cfg.wd, pool);
-        adam_update_parallel(b2, master.gb2, mb2, vb2, t_adam, clip_scale, 0.0f, pool);
+        adam_update_parallel(W1, master.gW1, mW1, vW1, t_adam, lr, clip_scale, cfg.wd, pool);
+        adam_update_parallel(b1, master.gb1, mb1, vb1, t_adam, lr, clip_scale, 0.0f, pool);
+        adam_update_parallel(W2, master.gW2, mW2, vW2, t_adam, lr, clip_scale, cfg.wd, pool);
+        adam_update_parallel(b2, master.gb2, mb2, vb2, t_adam, lr, clip_scale, 0.0f, pool);
 
         return static_cast<float>(loss_sum / static_cast<double>(batch_size));
     }
 
-    int predict_next(const int32_t* context, float temperature, RNG* rng, ThreadPool* pool = nullptr) const {
+    int predict_next(
+        const int32_t* context,
+        const SamplingConfig& sampling,
+        const std::vector<int32_t>* recent_tokens,
+        RNG* rng,
+        ThreadPool* pool = nullptr) const
+    {
         int D = D_phi;
         int H = cfg.mlp_hidden;
         int V = cfg.vocab_size;
@@ -372,7 +424,7 @@ struct LAERCModel {
             forward(feat.data(), h1p.data(), h1a.data(), lg.data());
         }
 
-        return sample_from_logits(lg.data(), V, temperature, rng);
+        return sample_from_logits(lg.data(), V, sampling, recent_tokens, rng);
     }
 
     void save(FILE* f, const BPETokenizer& tok) const {

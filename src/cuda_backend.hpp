@@ -33,7 +33,8 @@ public:
     LaercGpuTrainer(const LaercGpuTrainer&) = delete;
     LaercGpuTrainer& operator=(const LaercGpuTrainer&) = delete;
 
-    void train_step(const int* host_positions, int batch_size);
+    void train_step(const int* host_positions, int batch_size, float lr);
+    float eval_loss(const std::vector<int>& val_positions);
     float fetch_and_reset_loss(int steps_accumulated);
     void download_weights(LAERCModel& model) const;
 
@@ -71,7 +72,11 @@ inline LaercGpuTrainer::LaercGpuTrainer(const LAERCModel&, const std::vector<int
 
 inline LaercGpuTrainer::~LaercGpuTrainer() = default;
 
-inline void LaercGpuTrainer::train_step(const int*, int) {
+inline void LaercGpuTrainer::train_step(const int*, int, float) {
+    throw std::runtime_error("CUDA support is not compiled in");
+}
+
+inline float LaercGpuTrainer::eval_loss(const std::vector<int>&) {
     throw std::runtime_error("CUDA support is not compiled in");
 }
 

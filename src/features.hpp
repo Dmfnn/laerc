@@ -6,9 +6,18 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <utility>
 #include <vector>
 
 namespace ngrc {
+
+struct SamplingConfig {
+    float temperature = 0.8f;
+    int   top_k       = 40;
+    float top_p       = 0.9f;
+    float rep_penalty = 1.15f;
+    int   rep_window  = 64;
+};
 
 inline int ngrc_feature_dim(int d_model, int k, int p) {
     int linear    = k * d_model;
@@ -64,7 +73,6 @@ inline std::vector<float> compute_ppmi_svd_embeddings(
 
     std::vector<float> cooc(static_cast<size_t>(vocab_size) * vocab_size, 0.0f);
 
-    // Partition by center-token row range so each thread writes disjoint rows with zero extra memory.
     pool.parallel_chunks(0, vocab_size, [&](int, int64_t v_begin, int64_t v_end) {
         int lo = static_cast<int>(v_begin);
         int hi = static_cast<int>(v_end);
@@ -94,7 +102,6 @@ inline std::vector<float> compute_ppmi_svd_embeddings(
     for (double val : row_sum) total_weight += val;
     if (total_weight < 1.0) total_weight = 1.0;
 
-    // Convert cooc in-place to PPMI to halve peak memory usage.
     pool.parallel_for(0, vocab_size, [&](int64_t row) {
         float* row_ptr = &cooc[static_cast<size_t>(row) * vocab_size];
         double r_sum = row_sum[static_cast<size_t>(row)];
@@ -117,7 +124,6 @@ inline std::vector<float> compute_ppmi_svd_embeddings(
         truncated_svd_power(cooc, vocab_size, vocab_size, d_model, 50, 1e-4f, U, S, V, pool);
     }
 
-    // U is row-major [vocab_size x d_model], matching embed layout directly.
     std::vector<float> sqrt_s(static_cast<size_t>(d_model), 0.0f);
     for (int dim = 0; dim < d_model; ++dim) {
         if (dim < static_cast<int>(S.size()) && S[static_cast<size_t>(dim)] > 0.0f) {
@@ -143,38 +149,97 @@ inline std::vector<float> compute_ppmi_svd_embeddings(
 }
 
 inline int sample_from_logits(
-    const float* logits, int vocab_size, float temperature, RNG* rng)
+    const float* logits, int vocab_size,
+    const SamplingConfig& cfg,
+    const std::vector<int32_t>* recent_tokens,
+    RNG* rng)
 {
     if (vocab_size <= 0) return 0;
-    if (temperature <= 0.0f) {
+
+    std::vector<float> work(logits, logits + vocab_size);
+
+    if (cfg.rep_penalty > 1.0f && recent_tokens && !recent_tokens->empty() && cfg.rep_window > 0) {
+        size_t total = recent_tokens->size();
+        size_t start = (total > static_cast<size_t>(cfg.rep_window))
+                           ? (total - static_cast<size_t>(cfg.rep_window))
+                           : 0;
+        std::vector<uint8_t> seen(static_cast<size_t>(vocab_size), 0);
+        for (size_t idx = start; idx < total; ++idx) {
+            int32_t tok = (*recent_tokens)[idx];
+            if (tok < 0 || tok >= vocab_size) continue;
+            if (seen[static_cast<size_t>(tok)]) continue;
+            seen[static_cast<size_t>(tok)] = 1;
+            float& val = work[static_cast<size_t>(tok)];
+            val = (val > 0.0f) ? (val / cfg.rep_penalty) : (val * cfg.rep_penalty);
+        }
+    }
+
+    if (cfg.temperature <= 0.0f) {
         int best = 0;
         for (int tok = 1; tok < vocab_size; ++tok) {
-            if (logits[tok] > logits[best]) best = tok;
+            if (work[static_cast<size_t>(tok)] > work[static_cast<size_t>(best)]) best = tok;
         }
         return best;
     }
 
-    float max_logit = logits[0];
-    for (int tok = 1; tok < vocab_size; ++tok) {
-        if (logits[tok] > max_logit) max_logit = logits[tok];
+    float inv_temp = 1.0f / cfg.temperature;
+    std::vector<std::pair<float, int>> cands(static_cast<size_t>(vocab_size));
+    for (int tok = 0; tok < vocab_size; ++tok) {
+        cands[static_cast<size_t>(tok)] = {work[static_cast<size_t>(tok)] * inv_temp, tok};
     }
 
-    std::vector<float> probs(static_cast<size_t>(vocab_size));
+    int keep = vocab_size;
+    bool need_sort = (cfg.top_p > 0.0f && cfg.top_p < 1.0f);
+    if (cfg.top_k > 0 && cfg.top_k < vocab_size) {
+        keep = cfg.top_k;
+        std::partial_sort(
+            cands.begin(), cands.begin() + keep, cands.end(),
+            [](const auto& a, const auto& b) { return a.first > b.first; });
+        cands.resize(static_cast<size_t>(keep));
+    } else if (need_sort) {
+        std::sort(
+            cands.begin(), cands.end(),
+            [](const auto& a, const auto& b) { return a.first > b.first; });
+    }
+
+    float max_val = cands[0].first;
+    if (!need_sort && !(cfg.top_k > 0 && cfg.top_k < vocab_size)) {
+        for (int idx = 1; idx < keep; ++idx) {
+            if (cands[static_cast<size_t>(idx)].first > max_val) {
+                max_val = cands[static_cast<size_t>(idx)].first;
+            }
+        }
+    }
+
+    std::vector<float> probs(static_cast<size_t>(keep));
     double sum = 0.0;
-    float inv_temp = 1.0f / temperature;
-    for (int tok = 0; tok < vocab_size; ++tok) {
-        float val = std::exp((logits[tok] - max_logit) * inv_temp);
-        probs[static_cast<size_t>(tok)] = val;
-        sum += static_cast<double>(val);
+    for (int idx = 0; idx < keep; ++idx) {
+        float ex = std::exp(cands[static_cast<size_t>(idx)].first - max_val);
+        probs[static_cast<size_t>(idx)] = ex;
+        sum += static_cast<double>(ex);
     }
 
-    double draw = static_cast<double>(rng ? rng->f32() : 0.5f) * sum;
-    double cum = 0.0;
-    for (int tok = 0; tok < vocab_size; ++tok) {
-        cum += static_cast<double>(probs[static_cast<size_t>(tok)]);
-        if (cum >= draw) return tok;
+    int cutoff = keep;
+    double kept_sum = sum;
+    if (need_sort) {
+        double cum = 0.0;
+        double threshold = static_cast<double>(cfg.top_p) * sum;
+        cutoff = 0;
+        for (int idx = 0; idx < keep; ++idx) {
+            cum += static_cast<double>(probs[static_cast<size_t>(idx)]);
+            cutoff = idx + 1;
+            if (cum >= threshold) break;
+        }
+        kept_sum = cum;
     }
-    return vocab_size - 1;
+
+    double draw = static_cast<double>(rng ? rng->f32() : 0.5f) * kept_sum;
+    double cum = 0.0;
+    for (int idx = 0; idx < cutoff; ++idx) {
+        cum += static_cast<double>(probs[static_cast<size_t>(idx)]);
+        if (cum >= draw) return cands[static_cast<size_t>(idx)].second;
+    }
+    return cands[static_cast<size_t>(cutoff - 1)].second;
 }
 
 } // namespace ngrc

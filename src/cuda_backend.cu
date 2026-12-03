@@ -90,8 +90,6 @@ struct DeviceBuffer {
 
 // -------------------- CUDA Kernels --------------------
 
-// Builds row-major feature matrix [B x D_phi] directly from token IDs & embedding table.
-// Matches CPU ngrc_build_features layout identically.
 __global__ void build_features_kernel(
     const float* __restrict__ embed,
     const int32_t* __restrict__ ids,
@@ -136,7 +134,6 @@ __global__ void build_features_kernel(
     }
 }
 
-// Contiguous range version for NGRC streaming blocks: positions[b] = block_pos + b.
 __global__ void build_features_range_kernel(
     const float* __restrict__ embed,
     const int32_t* __restrict__ ids,
@@ -219,7 +216,6 @@ __global__ void bias_add_kernel(
     logits[idx] += b2[idx % V];
 }
 
-// One block (256 threads) per batch item: numerically stable log-sum-exp CE + scaled dlogits.
 __global__ void softmax_ce_backward_kernel(
     const float* __restrict__ logits,
     const int32_t* __restrict__ ids,
@@ -452,7 +448,6 @@ void truncated_svd_power_gpu(
             bool degenerate = false;
             for (int iter = 0; iter < max_iter; ++iter) {
                 u_prev = u;
-                // v = A^T * u (row-major A [rows x cols] == col-major A^T [cols x rows])
                 CUBLAS_CHECK(cublasSgemv(handle, CUBLAS_OP_N, cols, rows,
                                          &alpha_1, d_A.ptr, cols, d_u.ptr, 1,
                                          &beta_0, d_v.ptr, 1));
@@ -460,7 +455,6 @@ void truncated_svd_power_gpu(
                 if (normalize_and_ortho(v, v_basis) < 1e-12f) { degenerate = true; break; }
                 d_v.upload(v.data(), v.size());
 
-                // u = A * v
                 CUBLAS_CHECK(cublasSgemv(handle, CUBLAS_OP_T, cols, rows,
                                          &alpha_1, d_A.ptr, cols, d_v.ptr, 1,
                                          &beta_0, d_u.ptr, 1));
@@ -492,7 +486,6 @@ void truncated_svd_power_gpu(
             u_basis.push_back(u);
             v_basis.push_back(v);
 
-            // Deflation: A_rm -= sigma * u * v^T  <=>  A_cm += (-sigma) * v * u^T
             d_u.upload(u.data(), u.size());
             float neg_sigma = -sigma;
             CUBLAS_CHECK(cublasSger(handle, cols, rows, &neg_sigma,
@@ -548,7 +541,6 @@ void ngrc_accumulate_gram_gpu(
                 d_model, k, p, D_phi, blk, d_phi.ptr);
             CUDA_CHECK(cudaGetLastError());
 
-            // Row-major lower triangle == col-major UPPER triangle: G += Phi^T @ Phi
             CUBLAS_CHECK(cublasSsyrk(
                 handle, CUBLAS_FILL_MODE_UPPER, CUBLAS_OP_N,
                 D_phi, blk,
@@ -610,10 +602,55 @@ struct LaercGpuTrainer::Impl {
 
     DeviceBuffer<float> d_grad_sq;
     DeviceBuffer<float> d_loss_accum;
+    DeviceBuffer<float> d_eval_loss;
 
     ~Impl() {
         if (stream) cudaStreamDestroy(stream);
         if (cublas) cublasDestroy(cublas);
+    }
+
+    void forward_and_ce(const int* host_positions, int B, float* loss_accum_ptr) {
+        int D = D_phi;
+        int H = cfg.mlp_hidden;
+        int V = cfg.vocab_size;
+        const float alpha_1 = 1.0f;
+        const float beta_0  = 0.0f;
+
+        d_positions.upload_async(host_positions, static_cast<size_t>(B), stream);
+
+        build_features_kernel<<<B, 256, 0, stream>>>(
+            d_embed.ptr, d_ids.ptr, d_positions.ptr,
+            cfg.d_model, cfg.k, cfg.p, D, B, d_phi.ptr);
+        CUDA_CHECK(cudaGetLastError());
+
+        CUBLAS_CHECK(cublasSgemm(
+            cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+            H, B, D,
+            &alpha_1, d_W1.ptr, D,
+            d_phi.ptr, D,
+            &beta_0, d_h1p.ptr, H));
+
+        int bh = B * H;
+        bias_silu_kernel<<<grid_1d(static_cast<size_t>(bh)), 256, 0, stream>>>(
+            d_h1p.ptr, d_h1a.ptr, d_b1.ptr, H, bh);
+        CUDA_CHECK(cudaGetLastError());
+
+        CUBLAS_CHECK(cublasSgemm(
+            cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+            V, B, H,
+            &alpha_1, d_W2.ptr, H,
+            d_h1a.ptr, H,
+            &beta_0, d_logits.ptr, V));
+
+        int bv = B * V;
+        bias_add_kernel<<<grid_1d(static_cast<size_t>(bv)), 256, 0, stream>>>(
+            d_logits.ptr, d_b2.ptr, V, bv);
+        CUDA_CHECK(cudaGetLastError());
+
+        softmax_ce_backward_kernel<<<B, 256, 0, stream>>>(
+            d_logits.ptr, d_ids.ptr, d_positions.ptr,
+            V, B, d_dlogits.ptr, loss_accum_ptr);
+        CUDA_CHECK(cudaGetLastError());
     }
 };
 
@@ -665,6 +702,7 @@ LaercGpuTrainer::LaercGpuTrainer(
 
     st.d_grad_sq.allocate(1);
     st.d_loss_accum.allocate(1);
+    st.d_eval_loss.allocate(1);
 
     st.d_ids.upload_async(ids.data(), ids.size(), st.stream);
     st.d_embed.upload_async(model.embed.data(), model.embed.size(), st.stream);
@@ -678,13 +716,14 @@ LaercGpuTrainer::LaercGpuTrainer(
     st.d_mW2.zero_async(st.stream); st.d_vW2.zero_async(st.stream);
     st.d_mb2.zero_async(st.stream); st.d_vb2.zero_async(st.stream);
     st.d_loss_accum.zero_async(st.stream);
+    st.d_eval_loss.zero_async(st.stream);
 
     CUDA_CHECK(cudaStreamSynchronize(st.stream));
 }
 
 LaercGpuTrainer::~LaercGpuTrainer() = default;
 
-void LaercGpuTrainer::train_step(const int* host_positions, int batch_size) {
+void LaercGpuTrainer::train_step(const int* host_positions, int batch_size, float lr) {
     auto& st = *impl_;
     if (batch_size <= 0 || batch_size > st.max_batch) {
         throw std::runtime_error("invalid batch_size for LaercGpuTrainer");
@@ -694,51 +733,13 @@ void LaercGpuTrainer::train_step(const int* host_positions, int batch_size) {
     int D = st.D_phi;
     int H = st.cfg.mlp_hidden;
     int V = st.cfg.vocab_size;
+    int bh = B * H;
 
     const float alpha_1 = 1.0f;
     const float beta_0  = 0.0f;
 
-    // 1. Copy minibatch positions and build features [B x D] on GPU
-    st.d_positions.upload_async(host_positions, static_cast<size_t>(B), st.stream);
+    st.forward_and_ce(host_positions, B, st.d_loss_accum.ptr);
 
-    build_features_kernel<<<B, 256, 0, st.stream>>>(
-        st.d_embed.ptr, st.d_ids.ptr, st.d_positions.ptr,
-        st.cfg.d_model, st.cfg.k, st.cfg.p, D, B, st.d_phi.ptr);
-    CUDA_CHECK(cudaGetLastError());
-
-    // 2. Forward Layer 1: H1p [B x H] = Phi [B x D] @ W1^T [D x H] + b1; H1a = SiLU(H1p)
-    CUBLAS_CHECK(cublasSgemm(
-        st.cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-        H, B, D,
-        &alpha_1, st.d_W1.ptr, D,
-        st.d_phi.ptr, D,
-        &beta_0, st.d_h1p.ptr, H));
-
-    int bh = B * H;
-    bias_silu_kernel<<<grid_1d(static_cast<size_t>(bh)), 256, 0, st.stream>>>(
-        st.d_h1p.ptr, st.d_h1a.ptr, st.d_b1.ptr, H, bh);
-    CUDA_CHECK(cudaGetLastError());
-
-    // 3. Forward Layer 2: Logits [B x V] = H1a [B x H] @ W2^T [H x V] + b2
-    CUBLAS_CHECK(cublasSgemm(
-        st.cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-        V, B, H,
-        &alpha_1, st.d_W2.ptr, H,
-        st.d_h1a.ptr, H,
-        &beta_0, st.d_logits.ptr, V));
-
-    int bv = B * V;
-    bias_add_kernel<<<grid_1d(static_cast<size_t>(bv)), 256, 0, st.stream>>>(
-        st.d_logits.ptr, st.d_b2.ptr, V, bv);
-    CUDA_CHECK(cudaGetLastError());
-
-    // 4. Softmax + Cross-Entropy loss + scaled dlogits = (probs - one_hot) / B
-    softmax_ce_backward_kernel<<<B, 256, 0, st.stream>>>(
-        st.d_logits.ptr, st.d_ids.ptr, st.d_positions.ptr,
-        V, B, st.d_dlogits.ptr, st.d_loss_accum.ptr);
-    CUDA_CHECK(cudaGetLastError());
-
-    // 5. Backward Layer 2: gW2 [V x H] = dLogits^T @ H1a; gb2 = sum_b dLogits; dH1a = dLogits @ W2
     CUBLAS_CHECK(cublasSgemm(
         st.cublas, CUBLAS_OP_N, CUBLAS_OP_T,
         H, V, B,
@@ -757,7 +758,6 @@ void LaercGpuTrainer::train_step(const int* host_positions, int batch_size) {
         st.d_dlogits.ptr, V,
         &beta_0, st.d_dh1a.ptr, H));
 
-    // 6. Backward SiLU & Layer 1: gW1 [H x D] = dH1p^T @ Phi; gb1 = sum_b dH1p
     silu_backward_kernel<<<grid_1d(static_cast<size_t>(bh)), 256, 0, st.stream>>>(
         st.d_h1p.ptr, st.d_dh1a.ptr, st.d_dh1p.ptr, bh);
     CUDA_CHECK(cudaGetLastError());
@@ -773,7 +773,6 @@ void LaercGpuTrainer::train_step(const int* host_positions, int batch_size) {
         st.d_dh1p.ptr, B, H, st.d_gb1.ptr);
     CUDA_CHECK(cudaGetLastError());
 
-    // 7. Global L2 gradient norm squared on device
     st.d_grad_sq.zero_async(st.stream);
     auto accum_sq = [&](const DeviceBuffer<float>& buf) {
         int blocks = std::min(grid_1d(buf.count, 256), 256);
@@ -787,7 +786,6 @@ void LaercGpuTrainer::train_step(const int* host_positions, int batch_size) {
     accum_sq(st.d_gW2);
     accum_sq(st.d_gb2);
 
-    // 8. Fused gradient clipping + AdamW update on device (no host sync!)
     st.step++;
     float inv_bc1 = 1.0f / (1.0f - std::pow(st.cfg.beta1, static_cast<float>(st.step)));
     float inv_bc2 = 1.0f / (1.0f - std::pow(st.cfg.beta2, static_cast<float>(st.step)));
@@ -797,7 +795,7 @@ void LaercGpuTrainer::train_step(const int* host_positions, int batch_size) {
         if (p_buf.count == 0) return;
         adamw_update_kernel<<<grid_1d(p_buf.count, 256), 256, 0, st.stream>>>(
             p_buf.ptr, g_buf.ptr, m_buf.ptr, v_buf.ptr, p_buf.count,
-            st.d_grad_sq.ptr, st.cfg.clip_norm, st.cfg.lr, wd,
+            st.d_grad_sq.ptr, st.cfg.clip_norm, lr, wd,
             st.cfg.beta1, st.cfg.beta2, st.cfg.eps, inv_bc1, inv_bc2);
         CUDA_CHECK(cudaGetLastError());
     };
@@ -805,6 +803,25 @@ void LaercGpuTrainer::train_step(const int* host_positions, int batch_size) {
     run_adamw(st.d_b1, st.d_gb1, st.d_mb1, st.d_vb1, 0.0f);
     run_adamw(st.d_W2, st.d_gW2, st.d_mW2, st.d_vW2, st.cfg.wd);
     run_adamw(st.d_b2, st.d_gb2, st.d_mb2, st.d_vb2, 0.0f);
+}
+
+float LaercGpuTrainer::eval_loss(const std::vector<int>& val_positions) {
+    auto& st = *impl_;
+    if (val_positions.empty()) return 0.0f;
+
+    double total_loss = 0.0;
+    size_t total = val_positions.size();
+    for (size_t offset = 0; offset < total; offset += static_cast<size_t>(st.max_batch)) {
+        int chunk = static_cast<int>(std::min(static_cast<size_t>(st.max_batch), total - offset));
+        st.d_eval_loss.zero_async(st.stream);
+        st.forward_and_ce(val_positions.data() + offset, chunk, st.d_eval_loss.ptr);
+        float chunk_mean = 0.0f;
+        CUDA_CHECK(cudaMemcpyAsync(&chunk_mean, st.d_eval_loss.ptr, sizeof(float),
+                                   cudaMemcpyDeviceToHost, st.stream));
+        CUDA_CHECK(cudaStreamSynchronize(st.stream));
+        total_loss += static_cast<double>(chunk_mean) * static_cast<double>(chunk);
+    }
+    return static_cast<float>(total_loss / static_cast<double>(total));
 }
 
 float LaercGpuTrainer::fetch_and_reset_loss(int steps_accumulated) {

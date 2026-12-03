@@ -134,7 +134,6 @@ struct NGRCModel {
             }
         }
 
-        // Properly mirror lower triangle -> upper triangle
         for (int row = 0; row < D; ++row) {
             for (int col = 0; col < row; ++col) {
                 G[static_cast<size_t>(col) * D + row] = G[static_cast<size_t>(row) * D + col];
@@ -169,7 +168,13 @@ struct NGRCModel {
         printf("[ngrc] training done.\n");
     }
 
-    int predict_next(const int32_t* context, float temperature, RNG* rng, ThreadPool* pool = nullptr) const {
+    int predict_next(
+        const int32_t* context,
+        const SamplingConfig& sampling,
+        const std::vector<int32_t>* recent_tokens,
+        RNG* rng,
+        ThreadPool* pool = nullptr) const
+    {
         int D = D_phi;
         int V = cfg.vocab_size;
         std::vector<float> feat(static_cast<size_t>(D));
@@ -189,7 +194,7 @@ struct NGRCModel {
             for (int tok = 0; tok < V; ++tok) compute_row(tok);
         }
 
-        return sample_from_logits(logits.data(), V, temperature, rng);
+        return sample_from_logits(logits.data(), V, sampling, recent_tokens, rng);
     }
 
     void save(FILE* f, const BPETokenizer& tok) const {
