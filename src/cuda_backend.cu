@@ -5,6 +5,7 @@
 #include "laerc_v2.hpp"
 
 #include <cublas_v2.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -1639,6 +1640,413 @@ __global__ void gdn_masked_softmax_ce_kernel(
     }
 }
 
+__global__ void fp32_to_fp16_scale_kernel(
+    const float* __restrict__ src,
+    __half* __restrict__ dst,
+    size_t count,
+    float scale)
+{
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= count) return;
+    float v = src[idx] * scale;
+    if (v > 65504.0f) v = 65504.0f;
+    else if (v < -65504.0f) v = -65504.0f;
+    dst[idx] = __float2half_rn(v);
+}
+
+__global__ void sum_rows_add_fast_kernel(
+    const float* __restrict__ mat,
+    int rows, int cols,
+    float* __restrict__ out)
+{
+    __shared__ float smem[256];
+    int col = blockIdx.x;
+    if (col >= cols) return;
+    int tid = threadIdx.x;
+    float acc = 0.0f;
+    for (int r = tid; r < rows; r += blockDim.x) {
+        acc += mat[static_cast<size_t>(r) * cols + col];
+    }
+    smem[tid] = acc;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) smem[tid] += smem[tid + stride];
+        __syncthreads();
+    }
+    if (tid == 0) out[col] += smem[0];
+}
+
+__global__ void rmsnorm_backward_fast_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ inv_rms_arr,
+    const float* __restrict__ g,
+    const float* __restrict__ dy,
+    float* __restrict__ dx,
+    float* __restrict__ gg,
+    int dim, int batch_size)
+{
+    __shared__ float smem[256];
+    int tid = threadIdx.x;
+    float acc_gg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int b = blockIdx.x; b < batch_size; b += gridDim.x) {
+        const float* x_row  = x  + static_cast<size_t>(b) * dim;
+        const float* dy_row = dy + static_cast<size_t>(b) * dim;
+        float* dx_row       = dx + static_cast<size_t>(b) * dim;
+        float inv_rms       = inv_rms_arr[b];
+
+        float local_dot = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            int i = tid + k * 256;
+            if (i < dim) {
+                float xhat = x_row[i] * inv_rms;
+                float dy_i = dy_row[i];
+                acc_gg[k] += dy_i * xhat;
+                local_dot += (dy_i * g[i]) * xhat;
+            }
+        }
+        for (int i = tid + 1024; i < dim; i += 256) {
+            float xhat = x_row[i] * inv_rms;
+            float dy_i = dy_row[i];
+            atomicAdd(&gg[i], dy_i * xhat);
+            local_dot += (dy_i * g[i]) * xhat;
+        }
+        smem[tid] = local_dot;
+        __syncthreads();
+        for (int stride = 128; stride > 0; stride >>= 1) {
+            if (tid < stride) smem[tid] += smem[tid + stride];
+            __syncthreads();
+        }
+        float mean_c = smem[0] / static_cast<float>(dim);
+        for (int i = tid; i < dim; i += 256) {
+            float xhat = x_row[i] * inv_rms;
+            dx_row[i] = inv_rms * (dy_row[i] * g[i] - xhat * mean_c);
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        int i = tid + k * 256;
+        if (i < dim) atomicAdd(&gg[i], acc_gg[k]);
+    }
+}
+
+__global__ void gdn_head_rmsnorm_bwd_fast_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ inv_rms_arr,
+    const float* __restrict__ g,
+    const float* __restrict__ dy,
+    float* __restrict__ dx,
+    float* __restrict__ gg,
+    int BT, int H, int dh)
+{
+    __shared__ float smem[64];
+    int h   = blockIdx.x;
+    if (h >= H) return;
+    int tid = threadIdx.x;
+    int D   = H * dh;
+    const float* g_row = g + h * dh;
+    float* gg_row      = gg + h * dh;
+
+    float acc_gg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int bt = blockIdx.y; bt < BT; bt += gridDim.y) {
+        const float* x_row  = x  + static_cast<size_t>(bt) * D + h * dh;
+        const float* dy_row = dy + static_cast<size_t>(bt) * D + h * dh;
+        float* dx_row       = dx + static_cast<size_t>(bt) * D + h * dh;
+        float inv_rms       = inv_rms_arr[static_cast<size_t>(bt) * H + h];
+
+        float local_dot = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            int i = tid + k * 64;
+            if (i < dh) {
+                float xhat = x_row[i] * inv_rms;
+                float dy_i = dy_row[i];
+                acc_gg[k] += dy_i * xhat;
+                local_dot += (dy_i * g_row[i]) * xhat;
+            }
+        }
+        for (int i = tid + 256; i < dh; i += 64) {
+            float xhat = x_row[i] * inv_rms;
+            float dy_i = dy_row[i];
+            atomicAdd(&gg_row[i], dy_i * xhat);
+            local_dot += (dy_i * g_row[i]) * xhat;
+        }
+        smem[tid] = local_dot;
+        __syncthreads();
+        for (int stride = 32; stride > 0; stride >>= 1) {
+            if (tid < stride) smem[tid] += smem[tid + stride];
+            __syncthreads();
+        }
+        float mean_c = smem[0] / static_cast<float>(dh);
+        for (int i = tid; i < dh; i += 64) {
+            float xhat = x_row[i] * inv_rms;
+            dx_row[i] = inv_rms * (dy_row[i] * g_row[i] - xhat * mean_c);
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        int i = tid + k * 64;
+        if (i < dh) atomicAdd(&gg_row[i], acc_gg[k]);
+    }
+}
+
+// Register-resident dh==64 Gated DeltaNet forward (0 bank conflicts, 100% coalesced S layout [col*64 + row]).
+__global__ void __launch_bounds__(64, 4)
+gdn_recurrence_fwd_dh64_kernel(
+    const float* __restrict__ q_unit,
+    const float* __restrict__ k_unit,
+    const float* __restrict__ qkv_act,
+    const float* __restrict__ alpha_all,
+    const float* __restrict__ beta_all,
+    const uint8_t* __restrict__ seq_rst,
+    float* __restrict__ S_cur,
+    float* __restrict__ S_ckpt,
+    float* __restrict__ o_raw,
+    int B, int T, int H, int ckpt_step, int n_chunks)
+{
+    __shared__ float q_s[64];
+    __shared__ float k_s[64];
+
+    int bh = blockIdx.x;
+    if (bh >= B * H) return;
+    int b   = bh / H;
+    int h   = bh - b * H;
+    int row = threadIdx.x; // 0..63
+    int D   = H * 64;
+
+    float s_row[64];
+    float* S_g = S_cur + static_cast<size_t>(bh) * 4096;
+    #pragma unroll
+    for (int col = 0; col < 64; ++col) {
+        s_row[col] = S_g[col * 64 + row];
+    }
+
+    for (int t = 0; t < T; ++t) {
+        if (S_ckpt != nullptr && (t % ckpt_step) == 0) {
+            int c = t / ckpt_step;
+            float* dst = S_ckpt + (static_cast<size_t>(bh) * n_chunks + c) * 4096;
+            #pragma unroll
+            for (int col = 0; col < 64; ++col) dst[col * 64 + row] = s_row[col];
+        }
+        int bt = b * T + t;
+        if (seq_rst[bt]) {
+            #pragma unroll
+            for (int col = 0; col < 64; ++col) s_row[col] = 0.0f;
+        }
+
+        q_s[row] = q_unit[static_cast<size_t>(bt) * D + h * 64 + row];
+        k_s[row] = k_unit[static_cast<size_t>(bt) * D + h * 64 + row];
+        float v_i = qkv_act[static_cast<size_t>(bt) * (3 * D) + 2 * D + h * 64 + row];
+        __syncthreads();
+
+        float alpha = alpha_all[static_cast<size_t>(bt) * H + h];
+        float beta  = beta_all[static_cast<size_t>(bt) * H + h];
+        float pred  = 0.0f;
+        #pragma unroll
+        for (int col = 0; col < 64; ++col) {
+            float sd = alpha * s_row[col];
+            s_row[col] = sd;
+            pred = fmaf(sd, k_s[col], pred);
+        }
+        float coeff = beta * (v_i - pred);
+        float out_v = 0.0f;
+        #pragma unroll
+        for (int col = 0; col < 64; ++col) {
+            float sn = fmaf(coeff, k_s[col], s_row[col]);
+            s_row[col] = sn;
+            out_v = fmaf(sn, q_s[col], out_v);
+        }
+        o_raw[static_cast<size_t>(bt) * D + h * 64 + row] = out_v;
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int col = 0; col < 64; ++col) {
+        S_g[col * 64 + row] = s_row[col];
+    }
+}
+
+// Register-resident dh==64 Gated DeltaNet chunk backward (warp-shuffle reductions, 2 KB smem, 0 bank conflicts).
+__global__ void __launch_bounds__(64, 4)
+gdn_recurrence_bwd_chunk_dh64_kernel(
+    const float* __restrict__ q_unit,
+    const float* __restrict__ k_unit,
+    const float* __restrict__ qkv_act,
+    const float* __restrict__ alpha_all,
+    const float* __restrict__ beta_all,
+    const uint8_t* __restrict__ seq_rst,
+    const float* __restrict__ dor_all,
+    const float* __restrict__ S_ckpt,
+    float* __restrict__ S_chunk_hist,
+    float* __restrict__ err_chunk_hist,
+    float* __restrict__ dS_cur,
+    float* __restrict__ dq_unit_all,
+    float* __restrict__ dk_unit_all,
+    float* __restrict__ dv_all,
+    float* __restrict__ dalpha_all,
+    float* __restrict__ dbeta_all,
+    int B, int T, int H,
+    int ckpt_step, int n_chunks, int chunk_idx, int t0, int t1)
+{
+    __shared__ float q_s[64];
+    __shared__ float k_s[64];
+    __shared__ float red_dq[128];
+    __shared__ float red_dk[128];
+    __shared__ float red_ab[4];
+
+    int bh = blockIdx.x;
+    if (bh >= B * H) return;
+    int b    = bh / H;
+    int h    = bh - b * H;
+    int row  = threadIdx.x; // 0..63
+    int lane = row & 31;
+    int warp = row >> 5;
+    int D    = H * 64;
+    int len  = t1 - t0;
+
+    // Phase A: Replay chunk forward from S_ckpt[chunk_idx] in registers, saving S_prev [col*64 + row] & err
+    float s_row[64];
+    const float* ckpt_ptr = S_ckpt + (static_cast<size_t>(bh) * n_chunks + chunk_idx) * 4096;
+    #pragma unroll
+    for (int col = 0; col < 64; ++col) {
+        s_row[col] = ckpt_ptr[col * 64 + row];
+    }
+
+    for (int lt = 0; lt < len; ++lt) {
+        int t  = t0 + lt;
+        int bt = b * T + t;
+        if (seq_rst[bt]) {
+            #pragma unroll
+            for (int col = 0; col < 64; ++col) s_row[col] = 0.0f;
+        }
+        float* hist_S = S_chunk_hist + (static_cast<size_t>(bh) * ckpt_step + lt) * 4096;
+        #pragma unroll
+        for (int col = 0; col < 64; ++col) hist_S[col * 64 + row] = s_row[col];
+
+        k_s[row]  = k_unit[static_cast<size_t>(bt) * D + h * 64 + row];
+        float v_i = qkv_act[static_cast<size_t>(bt) * (3 * D) + 2 * D + h * 64 + row];
+        __syncthreads();
+
+        float alpha = alpha_all[static_cast<size_t>(bt) * H + h];
+        float beta  = beta_all[static_cast<size_t>(bt) * H + h];
+        float pred  = 0.0f;
+        #pragma unroll
+        for (int col = 0; col < 64; ++col) {
+            float sd = alpha * s_row[col];
+            s_row[col] = sd;
+            pred = fmaf(sd, k_s[col], pred);
+        }
+        float err = v_i - pred;
+        err_chunk_hist[(static_cast<size_t>(bh) * ckpt_step + lt) * 64 + row] = err;
+        float coeff = beta * err;
+        #pragma unroll
+        for (int col = 0; col < 64; ++col) {
+            s_row[col] = fmaf(coeff, k_s[col], s_row[col]);
+        }
+        __syncthreads();
+    }
+
+    // Phase B: Reuse s_row[64] as dS_row[64] walking backward from lt = len - 1 down to 0
+    float* dS_g = dS_cur + static_cast<size_t>(bh) * 4096;
+    #pragma unroll
+    for (int col = 0; col < 64; ++col) {
+        s_row[col] = dS_g[col * 64 + row];
+    }
+
+    for (int lt = len - 1; lt >= 0; --lt) {
+        int t  = t0 + lt;
+        int bt = b * T + t;
+
+        q_s[row]    = q_unit[static_cast<size_t>(bt) * D + h * 64 + row];
+        k_s[row]    = k_unit[static_cast<size_t>(bt) * D + h * 64 + row];
+        float err_i = err_chunk_hist[(static_cast<size_t>(bh) * ckpt_step + lt) * 64 + row];
+        float do_i  = dor_all[static_cast<size_t>(bt) * D + h * 64 + row];
+        __syncthreads();
+
+        float alpha = alpha_all[static_cast<size_t>(bt) * H + h];
+        float beta  = beta_all[static_cast<size_t>(bt) * H + h];
+        float be_i  = beta * err_i;
+
+        // B1: dS += outer(do, q), uk = dS @ k, dv = beta * uk
+        float uk = 0.0f;
+        #pragma unroll
+        for (int col = 0; col < 64; ++col) {
+            float dsv = fmaf(do_i, q_s[col], s_row[col]);
+            s_row[col] = dsv;
+            uk = fmaf(dsv, k_s[col], uk);
+        }
+        float derr_i = beta * uk;
+        dv_all[static_cast<size_t>(bt) * D + h * 64 + row] = derr_i;
+
+        // B2 + B3 fused: dq, dk via warp shuffle + dalpha, dbeta + dS_prev update
+        const float* hist_S = S_chunk_hist + (static_cast<size_t>(bh) * ckpt_step + lt) * 4096;
+        bool do_reset = (seq_rst[bt] != 0);
+        float local_da = 0.0f;
+        #pragma unroll
+        for (int col = 0; col < 64; ++col) {
+            float sp    = hist_S[col * 64 + row];
+            float dsv   = s_row[col];
+            float k_c   = k_s[col];
+            float s_dec = alpha * sp;
+            float s_t   = fmaf(be_i, k_c, s_dec);
+            float dq_p  = s_t * do_i;
+            float dk_p  = fmaf(dsv, be_i, -s_dec * derr_i);
+            dq_p += __shfl_down_sync(0xffffffffu, dq_p, 16);
+            dk_p += __shfl_down_sync(0xffffffffu, dk_p, 16);
+            dq_p += __shfl_down_sync(0xffffffffu, dq_p, 8);
+            dk_p += __shfl_down_sync(0xffffffffu, dk_p, 8);
+            dq_p += __shfl_down_sync(0xffffffffu, dq_p, 4);
+            dk_p += __shfl_down_sync(0xffffffffu, dk_p, 4);
+            dq_p += __shfl_down_sync(0xffffffffu, dq_p, 2);
+            dk_p += __shfl_down_sync(0xffffffffu, dk_p, 2);
+            dq_p += __shfl_down_sync(0xffffffffu, dq_p, 1);
+            dk_p += __shfl_down_sync(0xffffffffu, dk_p, 1);
+            if (lane == 0) {
+                red_dq[warp * 64 + col] = dq_p;
+                red_dk[warp * 64 + col] = dk_p;
+            }
+            float ds_dec = fmaf(-derr_i, k_c, dsv);
+            local_da = fmaf(ds_dec, sp, local_da);
+            s_row[col] = do_reset ? 0.0f : (alpha * ds_dec);
+        }
+
+        float local_db = uk * err_i;
+        local_da += __shfl_down_sync(0xffffffffu, local_da, 16);
+        local_db += __shfl_down_sync(0xffffffffu, local_db, 16);
+        local_da += __shfl_down_sync(0xffffffffu, local_da, 8);
+        local_db += __shfl_down_sync(0xffffffffu, local_db, 8);
+        local_da += __shfl_down_sync(0xffffffffu, local_da, 4);
+        local_db += __shfl_down_sync(0xffffffffu, local_db, 4);
+        local_da += __shfl_down_sync(0xffffffffu, local_da, 2);
+        local_db += __shfl_down_sync(0xffffffffu, local_db, 2);
+        local_da += __shfl_down_sync(0xffffffffu, local_da, 1);
+        local_db += __shfl_down_sync(0xffffffffu, local_db, 1);
+        if (lane == 0) {
+            red_ab[warp * 2 + 0] = local_da;
+            red_ab[warp * 2 + 1] = local_db;
+        }
+        __syncthreads();
+
+        dq_unit_all[static_cast<size_t>(bt) * D + h * 64 + row] = red_dq[row] + red_dq[64 + row];
+        dk_unit_all[static_cast<size_t>(bt) * D + h * 64 + row] = red_dk[row] + red_dk[64 + row];
+        if (row == 0) {
+            dalpha_all[static_cast<size_t>(bt) * H + h] = red_ab[0] + red_ab[2];
+            dbeta_all[static_cast<size_t>(bt) * H + h]  = red_ab[1] + red_ab[3];
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int col = 0; col < 64; ++col) {
+        dS_g[col * 64 + row] = s_row[col];
+    }
+}
+
 } // namespace
 
 // -------------------- Public API Implementation --------------------
@@ -3236,6 +3644,8 @@ struct GpuGdnReplica {
     DeviceBuffer<float> d_loss_accum;
     DeviceBuffer<float> d_grad_sq;
     DeviceBuffer<float> d_peer_buf;
+    DeviceBuffer<__half> d_half_a;
+    DeviceBuffer<__half> d_half_b;
 
     // Eval buffers (GPU 0 only)
     DeviceBuffer<int>   d_ev_cursors;
@@ -3261,10 +3671,76 @@ struct GdnGpuTrainer::Impl {
     int64_t step    = 0;
     bool has_reset_flags = false;
     bool has_loss_mask   = false;
+    bool use_fp16_tc     = false;
 
     std::vector<std::unique_ptr<GpuGdnReplica>> reps;
     std::vector<bool> can_p2p;
-    std::vector<float> host_staging;
+    float* host_staging = nullptr;
+    size_t host_staging_cap = 0;
+
+    ~Impl() {
+        if (host_staging) {
+            cudaFreeHost(host_staging);
+            host_staging = nullptr;
+            host_staging_cap = 0;
+        }
+    }
+
+    void ensure_host_staging(size_t count) {
+        if (host_staging_cap >= count) return;
+        if (host_staging) {
+            cudaFreeHost(host_staging);
+            host_staging = nullptr;
+            host_staging_cap = 0;
+        }
+        CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&host_staging),
+                                 count * sizeof(float), cudaHostAllocDefault));
+        host_staging_cap = count;
+    }
+
+    void gemm(
+        GpuGdnReplica& rep,
+        cublasOperation_t transA, cublasOperation_t transB,
+        int m, int n, int k,
+        const float* A_ptr, int lda, float scaleA,
+        const float* B_ptr, int ldb, float scaleB,
+        float* C_ptr, int ldc, float beta_c) const
+    {
+        if (use_fp16_tc && (m % 8 == 0) && (n % 8 == 0) && (k % 8 == 0)) {
+            size_t a_elems = static_cast<size_t>(lda) * ((transA == CUBLAS_OP_N) ? k : m);
+            size_t b_elems = static_cast<size_t>(ldb) * ((transB == CUBLAS_OP_N) ? n : k);
+            if (a_elems <= rep.d_half_a.count && b_elems <= rep.d_half_b.count) {
+                fp32_to_fp16_scale_kernel<<<grid_1d(a_elems, 256), 256, 0, rep.stream>>>(
+                    A_ptr, rep.d_half_a.ptr, a_elems, scaleA);
+                fp32_to_fp16_scale_kernel<<<grid_1d(b_elems, 256), 256, 0, rep.stream>>>(
+                    B_ptr, rep.d_half_b.ptr, b_elems, scaleB);
+                CUDA_CHECK(cudaGetLastError());
+                float alpha_eff = 1.0f / (scaleA * scaleB);
+                CUBLAS_CHECK(cublasGemmEx(
+                    rep.cublas, transA, transB,
+                    m, n, k,
+                    &alpha_eff,
+                    rep.d_half_a.ptr, CUDA_R_16F, lda,
+                    rep.d_half_b.ptr, CUDA_R_16F, ldb,
+                    &beta_c,
+                    C_ptr, CUDA_R_32F, ldc,
+#if defined(CUBLAS_VER_MAJOR) && CUBLAS_VER_MAJOR >= 11
+                    CUBLAS_COMPUTE_32F,
+#else
+                    CUDA_R_32F,
+#endif
+                    CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                return;
+            }
+        }
+        const float alpha_1 = 1.0f;
+        CUBLAS_CHECK(cublasSgemm(
+            rep.cublas, transA, transB,
+            m, n, k,
+            &alpha_1, A_ptr, lda,
+            B_ptr, ldb,
+            &beta_c, C_ptr, ldc));
+    }
 
     size_t fwd_smem_bytes() const {
         int dh = cfg.head_dim();
@@ -3292,12 +3768,12 @@ struct GdnGpuTrainer::Impl {
                 dst0.count * sizeof(float), rep0.stream));
         } else {
             CUDA_CHECK(cudaStreamSynchronize(rep0.stream));
-            if (host_staging.size() < dst0.count) host_staging.resize(dst0.count);
+            ensure_host_staging(dst0.count);
             CUDA_CHECK(cudaSetDevice(repg.device_id));
-            CUDA_CHECK(cudaMemcpy(host_staging.data(), src_g.ptr, dst0.count * sizeof(float),
+            CUDA_CHECK(cudaMemcpy(host_staging, src_g.ptr, dst0.count * sizeof(float),
                                   cudaMemcpyDeviceToHost));
             CUDA_CHECK(cudaSetDevice(0));
-            CUDA_CHECK(cudaMemcpyAsync(rep0.d_peer_buf.ptr, host_staging.data(),
+            CUDA_CHECK(cudaMemcpyAsync(rep0.d_peer_buf.ptr, host_staging,
                                        dst0.count * sizeof(float), cudaMemcpyHostToDevice, rep0.stream));
         }
         add_vec_kernel<<<grid_1d(dst0.count, 256), 256, 0, rep0.stream>>>(
@@ -3317,11 +3793,11 @@ struct GdnGpuTrainer::Impl {
         } else {
             CUDA_CHECK(cudaSetDevice(0));
             CUDA_CHECK(cudaStreamSynchronize(rep0.stream));
-            if (host_staging.size() < src0.count) host_staging.resize(src0.count);
-            CUDA_CHECK(cudaMemcpy(host_staging.data(), src0.ptr, src0.count * sizeof(float),
+            ensure_host_staging(src0.count);
+            CUDA_CHECK(cudaMemcpy(host_staging, src0.ptr, src0.count * sizeof(float),
                                   cudaMemcpyDeviceToHost));
             CUDA_CHECK(cudaSetDevice(repg.device_id));
-            CUDA_CHECK(cudaMemcpy(dst_g.ptr, host_staging.data(), src0.count * sizeof(float),
+            CUDA_CHECK(cudaMemcpy(dst_g.ptr, host_staging, src0.count * sizeof(float),
                                   cudaMemcpyHostToDevice));
             CUDA_CHECK(cudaSetDevice(0));
         }
@@ -3348,6 +3824,10 @@ struct GdnGpuTrainer::Impl {
         const float alpha_1 = 1.0f;
         const float beta_0  = 0.0f;
         const float beta_1  = 1.0f;
+        const float g_scale_logits = 4096.0f;
+        const float g_scale        = 1024.0f;
+        const int rms_bwd_blocks  = std::min(BT, 128);
+        const dim3 hrms_bwd_grid(static_cast<unsigned int>(H), static_cast<unsigned int>(std::min(BT, 32)));
         float weight_factor = static_cast<float>(B) / static_cast<float>(static_cast<int64_t>(total_batch) * grad_accum);
 
         // Zero atomicAdd gradient accumulators once per optimizer step
@@ -3393,12 +3873,8 @@ struct GdnGpuTrainer::Impl {
                 CUDA_CHECK(cudaGetLastError());
 
                 // qkv_raw = u1 @ W_qkv^T
-                CUBLAS_CHECK(cublasSgemm(
-                    rep.cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-                    C3, BT, D,
-                    &alpha_1, blk.W_qkv.ptr, D,
-                    blk.u1.ptr, D,
-                    &beta_0, blk.qkv_raw.ptr, C3));
+                gemm(rep, CUBLAS_OP_T, CUBLAS_OP_N, C3, BT, D,
+                     blk.W_qkv.ptr, D, 1.0f, blk.u1.ptr, D, 1.0f, blk.qkv_raw.ptr, C3, beta_0);
 
                 // Causal Conv1d + SiLU
                 gdn_causal_conv_silu_fwd_kernel<<<grid_1d(static_cast<size_t>(B) * C3, 256), 256, 0, rep.stream>>>(
@@ -3428,11 +3904,19 @@ struct GdnGpuTrainer::Impl {
                 CUDA_CHECK(cudaGetLastError());
 
                 // Gated DeltaNet recurrence (with chunk checkpoints)
-                gdn_recurrence_fwd_kernel<<<B * H, 64, smem_fwd, rep.stream>>>(
-                    blk.q_unit.ptr, blk.k_unit.ptr, blk.qkv_act.ptr,
-                    blk.alpha.ptr, blk.beta.ptr, rep.d_seq_rst.ptr,
-                    blk.S_cur.ptr, blk.S_ckpt.ptr, blk.o_raw.ptr,
-                    B, T, H, dh, GDN_CKPT_STEP, rep.n_chunks, use_smem);
+                if (dh == 64) {
+                    gdn_recurrence_fwd_dh64_kernel<<<B * H, 64, 0, rep.stream>>>(
+                        blk.q_unit.ptr, blk.k_unit.ptr, blk.qkv_act.ptr,
+                        blk.alpha.ptr, blk.beta.ptr, rep.d_seq_rst.ptr,
+                        blk.S_cur.ptr, blk.S_ckpt.ptr, blk.o_raw.ptr,
+                        B, T, H, GDN_CKPT_STEP, rep.n_chunks);
+                } else {
+                    gdn_recurrence_fwd_kernel<<<B * H, 64, smem_fwd, rep.stream>>>(
+                        blk.q_unit.ptr, blk.k_unit.ptr, blk.qkv_act.ptr,
+                        blk.alpha.ptr, blk.beta.ptr, rep.d_seq_rst.ptr,
+                        blk.S_cur.ptr, blk.S_ckpt.ptr, blk.o_raw.ptr,
+                        B, T, H, dh, GDN_CKPT_STEP, rep.n_chunks, use_smem);
+                }
                 CUDA_CHECK(cudaGetLastError());
 
                 // Per-head RMSNorm on o_raw
@@ -3442,23 +3926,15 @@ struct GdnGpuTrainer::Impl {
                 CUDA_CHECK(cudaGetLastError());
 
                 // z_pre = u1 @ W_g^T, o_gated = SiLU(z_pre) * o_norm
-                CUBLAS_CHECK(cublasSgemm(
-                    rep.cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-                    D, BT, D,
-                    &alpha_1, blk.W_g.ptr, D,
-                    blk.u1.ptr, D,
-                    &beta_0, blk.z_pre.ptr, D));
+                gemm(rep, CUBLAS_OP_T, CUBLAS_OP_N, D, BT, D,
+                     blk.W_g.ptr, D, 1.0f, blk.u1.ptr, D, 1.0f, blk.z_pre.ptr, D, beta_0);
                 swiglu_forward_kernel<<<grid_1d(static_cast<size_t>(BT) * D, 256), 256, 0, rep.stream>>>(
                     blk.z_pre.ptr, blk.o_norm.ptr, blk.o_gated.ptr, BT * D);
                 CUDA_CHECK(cudaGetLastError());
 
                 // x_mid = x_in + o_gated @ W_o^T
-                CUBLAS_CHECK(cublasSgemm(
-                    rep.cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-                    D, BT, D,
-                    &alpha_1, blk.W_o.ptr, D,
-                    blk.o_gated.ptr, D,
-                    &beta_0, blk.x_mid.ptr, D));
+                gemm(rep, CUBLAS_OP_T, CUBLAS_OP_N, D, BT, D,
+                     blk.W_o.ptr, D, 1.0f, blk.o_gated.ptr, D, 1.0f, blk.x_mid.ptr, D, beta_0);
                 residual_add_kernel<<<grid_1d(static_cast<size_t>(BT) * D, 256), 256, 0, rep.stream>>>(
                     blk.x_mid.ptr, blk.x_in.ptr, BT * D);
                 CUDA_CHECK(cudaGetLastError());
@@ -3468,27 +3944,15 @@ struct GdnGpuTrainer::Impl {
                     blk.x_mid.ptr, blk.g_norm2.ptr, blk.u2.ptr, blk.inv_rms2.ptr,
                     D, BT, cfg.norm_eps);
                 CUDA_CHECK(cudaGetLastError());
-                CUBLAS_CHECK(cublasSgemm(
-                    rep.cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-                    F, BT, D,
-                    &alpha_1, blk.W_gate.ptr, D,
-                    blk.u2.ptr, D,
-                    &beta_0, blk.gate.ptr, F));
-                CUBLAS_CHECK(cublasSgemm(
-                    rep.cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-                    F, BT, D,
-                    &alpha_1, blk.W_up.ptr, D,
-                    blk.u2.ptr, D,
-                    &beta_0, blk.up.ptr, F));
+                gemm(rep, CUBLAS_OP_T, CUBLAS_OP_N, F, BT, D,
+                     blk.W_gate.ptr, D, 1.0f, blk.u2.ptr, D, 1.0f, blk.gate.ptr, F, beta_0);
+                gemm(rep, CUBLAS_OP_T, CUBLAS_OP_N, F, BT, D,
+                     blk.W_up.ptr, D, 1.0f, blk.u2.ptr, D, 1.0f, blk.up.ptr, F, beta_0);
                 swiglu_forward_kernel<<<grid_1d(static_cast<size_t>(BT) * F, 256), 256, 0, rep.stream>>>(
                     blk.gate.ptr, blk.up.ptr, blk.mid.ptr, BT * F);
                 CUDA_CHECK(cudaGetLastError());
-                CUBLAS_CHECK(cublasSgemm(
-                    rep.cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-                    D, BT, F,
-                    &alpha_1, blk.W_down.ptr, F,
-                    blk.mid.ptr, F,
-                    &beta_0, next_x, D));
+                gemm(rep, CUBLAS_OP_T, CUBLAS_OP_N, D, BT, F,
+                     blk.W_down.ptr, F, 1.0f, blk.mid.ptr, F, 1.0f, next_x, D, beta_0);
                 residual_add_kernel<<<grid_1d(static_cast<size_t>(BT) * D, 256), 256, 0, rep.stream>>>(
                     next_x, blk.x_mid.ptr, BT * D);
                 CUDA_CHECK(cudaGetLastError());
@@ -3503,12 +3967,8 @@ struct GdnGpuTrainer::Impl {
             const float* head_w = cfg.tie_weights ? rep.d_embed.ptr : rep.d_W_head.ptr;
             float* g_head_w     = cfg.tie_weights ? rep.d_g_embed.ptr : rep.d_gW_head.ptr;
 
-            CUBLAS_CHECK(cublasSgemm(
-                rep.cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-                V, BT, D,
-                &alpha_1, head_w, D,
-                rep.d_y_norm.ptr, D,
-                &beta_0, rep.d_logits.ptr, V));
+            gemm(rep, CUBLAS_OP_T, CUBLAS_OP_N, V, BT, D,
+                 head_w, D, 1.0f, rep.d_y_norm.ptr, D, 1.0f, rep.d_logits.ptr, V, beta_0);
 
             gdn_masked_softmax_ce_kernel<<<BT, 256, 0, rep.stream>>>(
                 rep.d_logits.ptr, rep.d_seq_tgt.ptr, rep.d_seq_msk.ptr,
@@ -3517,19 +3977,11 @@ struct GdnGpuTrainer::Impl {
             CUDA_CHECK(cudaGetLastError());
 
             // 5. Head & Final RMSNorm Backward
-            CUBLAS_CHECK(cublasSgemm(
-                rep.cublas, CUBLAS_OP_N, CUBLAS_OP_T,
-                D, V, BT,
-                &alpha_1, rep.d_y_norm.ptr, D,
-                rep.d_dlogits.ptr, V,
-                &beta_acc, g_head_w, D));
-            CUBLAS_CHECK(cublasSgemm(
-                rep.cublas, CUBLAS_OP_N, CUBLAS_OP_N,
-                D, BT, V,
-                &alpha_1, head_w, D,
-                rep.d_dlogits.ptr, V,
-                &beta_0, rep.d_dy.ptr, D));
-            rmsnorm_backward_kernel<<<BT, 256, 0, rep.stream>>>(
+            gemm(rep, CUBLAS_OP_N, CUBLAS_OP_T, D, V, BT,
+                 rep.d_y_norm.ptr, D, 1.0f, rep.d_dlogits.ptr, V, g_scale_logits, g_head_w, D, beta_acc);
+            gemm(rep, CUBLAS_OP_N, CUBLAS_OP_N, D, BT, V,
+                 head_w, D, 1.0f, rep.d_dlogits.ptr, V, g_scale_logits, rep.d_dy.ptr, D, beta_0);
+            rmsnorm_backward_fast_kernel<<<rms_bwd_blocks, 256, 0, rep.stream>>>(
                 rep.d_x_final.ptr, rep.d_inv_rms_final.ptr, rep.d_g_final.ptr,
                 rep.d_dy.ptr, rep.d_dx.ptr, rep.d_gg_final.ptr, D, BT);
             CUDA_CHECK(cudaGetLastError());
@@ -3539,46 +3991,22 @@ struct GdnGpuTrainer::Impl {
                 auto& blk = rep.layers[static_cast<size_t>(l)];
 
                 // 6a. SwiGLU FFN backward
-                CUBLAS_CHECK(cublasSgemm(
-                    rep.cublas, CUBLAS_OP_N, CUBLAS_OP_T,
-                    F, D, BT,
-                    &alpha_1, blk.mid.ptr, F,
-                    rep.d_dx.ptr, D,
-                    &beta_acc, blk.gW_down.ptr, F));
-                CUBLAS_CHECK(cublasSgemm(
-                    rep.cublas, CUBLAS_OP_N, CUBLAS_OP_N,
-                    F, BT, D,
-                    &alpha_1, blk.W_down.ptr, F,
-                    rep.d_dx.ptr, D,
-                    &beta_0, rep.d_dmid.ptr, F));
+                gemm(rep, CUBLAS_OP_N, CUBLAS_OP_T, F, D, BT,
+                     blk.mid.ptr, F, 1.0f, rep.d_dx.ptr, D, g_scale, blk.gW_down.ptr, F, beta_acc);
+                gemm(rep, CUBLAS_OP_N, CUBLAS_OP_N, F, BT, D,
+                     blk.W_down.ptr, F, 1.0f, rep.d_dx.ptr, D, g_scale, rep.d_dmid.ptr, F, beta_0);
                 swiglu_backward_kernel<<<grid_1d(static_cast<size_t>(BT) * F, 256), 256, 0, rep.stream>>>(
                     blk.gate.ptr, blk.up.ptr, rep.d_dmid.ptr, rep.d_dgate.ptr, rep.d_dup.ptr, BT * F);
                 CUDA_CHECK(cudaGetLastError());
-                CUBLAS_CHECK(cublasSgemm(
-                    rep.cublas, CUBLAS_OP_N, CUBLAS_OP_T,
-                    D, F, BT,
-                    &alpha_1, blk.u2.ptr, D,
-                    rep.d_dgate.ptr, F,
-                    &beta_acc, blk.gW_gate.ptr, D));
-                CUBLAS_CHECK(cublasSgemm(
-                    rep.cublas, CUBLAS_OP_N, CUBLAS_OP_T,
-                    D, F, BT,
-                    &alpha_1, blk.u2.ptr, D,
-                    rep.d_dup.ptr, F,
-                    &beta_acc, blk.gW_up.ptr, D));
-                CUBLAS_CHECK(cublasSgemm(
-                    rep.cublas, CUBLAS_OP_N, CUBLAS_OP_N,
-                    D, BT, F,
-                    &alpha_1, blk.W_gate.ptr, D,
-                    rep.d_dgate.ptr, F,
-                    &beta_0, rep.d_du.ptr, D));
-                CUBLAS_CHECK(cublasSgemm(
-                    rep.cublas, CUBLAS_OP_N, CUBLAS_OP_N,
-                    D, BT, F,
-                    &alpha_1, blk.W_up.ptr, D,
-                    rep.d_dup.ptr, F,
-                    &beta_1, rep.d_du.ptr, D));
-                rmsnorm_backward_kernel<<<BT, 256, 0, rep.stream>>>(
+                gemm(rep, CUBLAS_OP_N, CUBLAS_OP_T, D, F, BT,
+                     blk.u2.ptr, D, 1.0f, rep.d_dgate.ptr, F, g_scale, blk.gW_gate.ptr, D, beta_acc);
+                gemm(rep, CUBLAS_OP_N, CUBLAS_OP_T, D, F, BT,
+                     blk.u2.ptr, D, 1.0f, rep.d_dup.ptr, F, g_scale, blk.gW_up.ptr, D, beta_acc);
+                gemm(rep, CUBLAS_OP_N, CUBLAS_OP_N, D, BT, F,
+                     blk.W_gate.ptr, D, 1.0f, rep.d_dgate.ptr, F, g_scale, rep.d_du.ptr, D, beta_0);
+                gemm(rep, CUBLAS_OP_N, CUBLAS_OP_N, D, BT, F,
+                     blk.W_up.ptr, D, 1.0f, rep.d_dup.ptr, F, g_scale, rep.d_du.ptr, D, beta_1);
+                rmsnorm_backward_fast_kernel<<<rms_bwd_blocks, 256, 0, rep.stream>>>(
                     blk.x_mid.ptr, blk.inv_rms2.ptr, blk.g_norm2.ptr,
                     rep.d_du.ptr, rep.d_dx_branch.ptr, blk.gg_norm2.ptr, D, BT);
                 CUDA_CHECK(cudaGetLastError());
@@ -3587,22 +4015,14 @@ struct GdnGpuTrainer::Impl {
                 CUDA_CHECK(cudaGetLastError());
 
                 // 6b. Output projection, SiLU gate, per-head RMSNorm backward
-                CUBLAS_CHECK(cublasSgemm(
-                    rep.cublas, CUBLAS_OP_N, CUBLAS_OP_T,
-                    D, D, BT,
-                    &alpha_1, blk.o_gated.ptr, D,
-                    rep.d_dx.ptr, D,
-                    &beta_acc, blk.gW_o.ptr, D));
-                CUBLAS_CHECK(cublasSgemm(
-                    rep.cublas, CUBLAS_OP_N, CUBLAS_OP_N,
-                    D, BT, D,
-                    &alpha_1, blk.W_o.ptr, D,
-                    rep.d_dx.ptr, D,
-                    &beta_0, rep.d_dog.ptr, D));
+                gemm(rep, CUBLAS_OP_N, CUBLAS_OP_T, D, D, BT,
+                     blk.o_gated.ptr, D, 1.0f, rep.d_dx.ptr, D, g_scale, blk.gW_o.ptr, D, beta_acc);
+                gemm(rep, CUBLAS_OP_N, CUBLAS_OP_N, D, BT, D,
+                     blk.W_o.ptr, D, 1.0f, rep.d_dx.ptr, D, g_scale, rep.d_dog.ptr, D, beta_0);
                 swiglu_backward_kernel<<<grid_1d(static_cast<size_t>(BT) * D, 256), 256, 0, rep.stream>>>(
                     blk.z_pre.ptr, blk.o_norm.ptr, rep.d_dog.ptr, rep.d_dzp.ptr, rep.d_don.ptr, BT * D);
                 CUDA_CHECK(cudaGetLastError());
-                gdn_head_rmsnorm_bwd_kernel<<<BT * H, 64, 0, rep.stream>>>(
+                gdn_head_rmsnorm_bwd_fast_kernel<<<hrms_bwd_grid, 64, 0, rep.stream>>>(
                     blk.o_raw.ptr, blk.inv_rms_o.ptr, blk.g_onorm.ptr,
                     rep.d_don.ptr, rep.d_dor.ptr, blk.gg_onorm.ptr, BT, H, dh);
                 CUDA_CHECK(cudaGetLastError());
@@ -3612,15 +4032,27 @@ struct GdnGpuTrainer::Impl {
                 for (int c = rep.n_chunks - 1; c >= 0; --c) {
                     int t0 = c * GDN_CKPT_STEP;
                     int t1 = std::min(T, t0 + GDN_CKPT_STEP);
-                    gdn_recurrence_bwd_chunk_kernel<<<B * H, 64, smem_bwd, rep.stream>>>(
-                        blk.q_unit.ptr, blk.k_unit.ptr, blk.qkv_act.ptr,
-                        blk.alpha.ptr, blk.beta.ptr, rep.d_seq_rst.ptr,
-                        rep.d_dor.ptr, blk.S_ckpt.ptr,
-                        rep.d_S_chunk_hist.ptr, rep.d_err_chunk_hist.ptr,
-                        rep.d_S_work.ptr, rep.d_dS_cur.ptr,
-                        rep.d_dq_unit.ptr, rep.d_dk_unit.ptr, rep.d_dv.ptr,
-                        rep.d_dalpha.ptr, rep.d_dbeta.ptr,
-                        B, T, H, dh, GDN_CKPT_STEP, rep.n_chunks, c, t0, t1, use_smem);
+                    if (dh == 64) {
+                        gdn_recurrence_bwd_chunk_dh64_kernel<<<B * H, 64, 0, rep.stream>>>(
+                            blk.q_unit.ptr, blk.k_unit.ptr, blk.qkv_act.ptr,
+                            blk.alpha.ptr, blk.beta.ptr, rep.d_seq_rst.ptr,
+                            rep.d_dor.ptr, blk.S_ckpt.ptr,
+                            rep.d_S_chunk_hist.ptr, rep.d_err_chunk_hist.ptr,
+                            rep.d_dS_cur.ptr,
+                            rep.d_dq_unit.ptr, rep.d_dk_unit.ptr, rep.d_dv.ptr,
+                            rep.d_dalpha.ptr, rep.d_dbeta.ptr,
+                            B, T, H, GDN_CKPT_STEP, rep.n_chunks, c, t0, t1);
+                    } else {
+                        gdn_recurrence_bwd_chunk_kernel<<<B * H, 64, smem_bwd, rep.stream>>>(
+                            blk.q_unit.ptr, blk.k_unit.ptr, blk.qkv_act.ptr,
+                            blk.alpha.ptr, blk.beta.ptr, rep.d_seq_rst.ptr,
+                            rep.d_dor.ptr, blk.S_ckpt.ptr,
+                            rep.d_S_chunk_hist.ptr, rep.d_err_chunk_hist.ptr,
+                            rep.d_S_work.ptr, rep.d_dS_cur.ptr,
+                            rep.d_dq_unit.ptr, rep.d_dk_unit.ptr, rep.d_dv.ptr,
+                            rep.d_dalpha.ptr, rep.d_dbeta.ptr,
+                            B, T, H, dh, GDN_CKPT_STEP, rep.n_chunks, c, t0, t1, use_smem);
+                    }
                     CUDA_CHECK(cudaGetLastError());
                 }
 
@@ -3640,37 +4072,21 @@ struct GdnGpuTrainer::Impl {
                 CUDA_CHECK(cudaGetLastError());
 
                 // 6f. W_qkv, W_g, W_ab, b_ab backward -> accumulate into d_du -> RMSNorm1 backward
-                CUBLAS_CHECK(cublasSgemm(
-                    rep.cublas, CUBLAS_OP_N, CUBLAS_OP_T,
-                    D, C3, BT,
-                    &alpha_1, blk.u1.ptr, D,
-                    rep.d_dqkv_raw.ptr, C3,
-                    &beta_acc, blk.gW_qkv.ptr, D));
-                CUBLAS_CHECK(cublasSgemm(
-                    rep.cublas, CUBLAS_OP_N, CUBLAS_OP_N,
-                    D, BT, C3,
-                    &alpha_1, blk.W_qkv.ptr, D,
-                    rep.d_dqkv_raw.ptr, C3,
-                    &beta_0, rep.d_du.ptr, D));
+                gemm(rep, CUBLAS_OP_N, CUBLAS_OP_T, D, C3, BT,
+                     blk.u1.ptr, D, 1.0f, rep.d_dqkv_raw.ptr, C3, g_scale, blk.gW_qkv.ptr, D, beta_acc);
+                gemm(rep, CUBLAS_OP_N, CUBLAS_OP_N, D, BT, C3,
+                     blk.W_qkv.ptr, D, 1.0f, rep.d_dqkv_raw.ptr, C3, g_scale, rep.d_du.ptr, D, beta_0);
 
-                CUBLAS_CHECK(cublasSgemm(
-                    rep.cublas, CUBLAS_OP_N, CUBLAS_OP_T,
-                    D, D, BT,
-                    &alpha_1, blk.u1.ptr, D,
-                    rep.d_dzp.ptr, D,
-                    &beta_acc, blk.gW_g.ptr, D));
-                CUBLAS_CHECK(cublasSgemm(
-                    rep.cublas, CUBLAS_OP_N, CUBLAS_OP_N,
-                    D, BT, D,
-                    &alpha_1, blk.W_g.ptr, D,
-                    rep.d_dzp.ptr, D,
-                    &beta_1, rep.d_du.ptr, D));
+                gemm(rep, CUBLAS_OP_N, CUBLAS_OP_T, D, D, BT,
+                     blk.u1.ptr, D, 1.0f, rep.d_dzp.ptr, D, g_scale, blk.gW_g.ptr, D, beta_acc);
+                gemm(rep, CUBLAS_OP_N, CUBLAS_OP_N, D, BT, D,
+                     blk.W_g.ptr, D, 1.0f, rep.d_dzp.ptr, D, g_scale, rep.d_du.ptr, D, beta_1);
 
                 gdn_ab_sigmoid_bwd_kernel<<<grid_1d(static_cast<size_t>(BT) * H, 256), 256, 0, rep.stream>>>(
                     blk.alpha.ptr, blk.beta.ptr, rep.d_dalpha.ptr, rep.d_dbeta.ptr,
                     rep.d_dab_pre.ptr, BT, H);
                 CUDA_CHECK(cudaGetLastError());
-                sum_rows_add_kernel<<<grid_1d(static_cast<size_t>(2 * H), 256), 256, 0, rep.stream>>>(
+                sum_rows_add_fast_kernel<<<2 * H, 256, 0, rep.stream>>>(
                     rep.d_dab_pre.ptr, BT, 2 * H, blk.gb_ab.ptr);
                 CUDA_CHECK(cudaGetLastError());
                 CUBLAS_CHECK(cublasSgemm(
@@ -3686,7 +4102,7 @@ struct GdnGpuTrainer::Impl {
                     rep.d_dab_pre.ptr, 2 * H,
                     &beta_1, rep.d_du.ptr, D));
 
-                rmsnorm_backward_kernel<<<BT, 256, 0, rep.stream>>>(
+                rmsnorm_backward_fast_kernel<<<rms_bwd_blocks, 256, 0, rep.stream>>>(
                     blk.x_in.ptr, blk.inv_rms1.ptr, blk.g_norm1.ptr,
                     rep.d_du.ptr, rep.d_dx_branch.ptr, blk.gg_norm1.ptr, D, BT);
                 CUDA_CHECK(cudaGetLastError());
@@ -3732,6 +4148,11 @@ GdnGpuTrainer::GdnGpuTrainer(
     st.step            = model.t_adam;
     st.has_reset_flags = (reset_flags != nullptr && reset_flags->size() == ids.size());
     st.has_loss_mask   = (loss_mask != nullptr && loss_mask->size() == ids.size());
+    {
+        cudaDeviceProp prop{};
+        CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
+        st.use_fp16_tc = (prop.major >= 7);
+    }
 
     int V  = st.cfg.vocab_size;
     int D  = st.cfg.d_model;
@@ -3930,6 +4351,18 @@ GdnGpuTrainer::GdnGpuTrainer(
         rep->d_loss_accum.allocate(1);
         rep->d_loss_accum.zero_async(rep->stream);
         rep->d_grad_sq.allocate(1);
+        if (st.use_fp16_tc) {
+            size_t half_a_sz = std::max(model.embed.size(),
+                                        std::max(static_cast<size_t>(C3) * D,
+                                                 std::max(static_cast<size_t>(F) * D,
+                                                          std::max(static_cast<size_t>(BT) * C3,
+                                                                   static_cast<size_t>(BT) * F))));
+            size_t half_b_sz = std::max(static_cast<size_t>(BT) * V,
+                                        std::max(static_cast<size_t>(BT) * C3,
+                                                 static_cast<size_t>(BT) * F));
+            rep->d_half_a.allocate(half_a_sz);
+            rep->d_half_b.allocate(half_b_sz);
+        }
 
         if (g == 0) {
             if (st.ngpus > 1) {
@@ -3965,6 +4398,13 @@ GdnGpuTrainer::GdnGpuTrainer(
         }
     }
     CUDA_CHECK(cudaSetDevice(0));
+    bool any_p2p = false;
+    for (int g = 1; g < st.ngpus; ++g) if (st.can_p2p[static_cast<size_t>(g)]) any_p2p = true;
+    printf("[gdn-v3-gpu] fast-path: recurrence=%s, gemm=%s, multi-gpu=%s\n",
+           (dh == 64) ? "dh64-reg" : "generic",
+           st.use_fp16_tc ? "FP16-TensorCore(FP32-acc)" : "FP32",
+           (st.ngpus <= 1) ? "single-gpu" : (any_p2p ? "P2P" : "pinned-host"));
+    fflush(stdout);
 }
 
 GdnGpuTrainer::~GdnGpuTrainer() = default;
@@ -4184,11 +4624,19 @@ float GdnGpuTrainer::eval_bptt_loss(int val_start, int val_end, int num_streams,
             gdn_l2_norm_qk_fwd_kernel<<<grid_1d(static_cast<size_t>(BT) * H, 256), 256, 0, rep0.stream>>>(
                 blk.qkv_act.ptr, blk.q_unit.ptr, blk.k_unit.ptr, nullptr, nullptr, BT, H, dh);
             CUDA_CHECK(cudaGetLastError());
-            gdn_recurrence_fwd_kernel<<<chunk * H, 64, smem_fwd, rep0.stream>>>(
-                blk.q_unit.ptr, blk.k_unit.ptr, blk.qkv_act.ptr,
-                blk.alpha.ptr, blk.beta.ptr, rep0.d_seq_rst.ptr,
-                rep0.d_ev_S.ptr, nullptr, blk.o_raw.ptr,
-                chunk, T, H, dh, GDN_CKPT_STEP, 1, use_smem);
+            if (dh == 64) {
+                gdn_recurrence_fwd_dh64_kernel<<<chunk * H, 64, 0, rep0.stream>>>(
+                    blk.q_unit.ptr, blk.k_unit.ptr, blk.qkv_act.ptr,
+                    blk.alpha.ptr, blk.beta.ptr, rep0.d_seq_rst.ptr,
+                    rep0.d_ev_S.ptr, nullptr, blk.o_raw.ptr,
+                    chunk, T, H, GDN_CKPT_STEP, 1);
+            } else {
+                gdn_recurrence_fwd_kernel<<<chunk * H, 64, smem_fwd, rep0.stream>>>(
+                    blk.q_unit.ptr, blk.k_unit.ptr, blk.qkv_act.ptr,
+                    blk.alpha.ptr, blk.beta.ptr, rep0.d_seq_rst.ptr,
+                    rep0.d_ev_S.ptr, nullptr, blk.o_raw.ptr,
+                    chunk, T, H, dh, GDN_CKPT_STEP, 1, use_smem);
+            }
             CUDA_CHECK(cudaGetLastError());
             gdn_head_rmsnorm_fwd_kernel<<<BT * H, 64, 0, rep0.stream>>>(
                 blk.o_raw.ptr, blk.g_onorm.ptr, blk.o_norm.ptr, nullptr, BT, H, dh, st.cfg.norm_eps);
