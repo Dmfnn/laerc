@@ -1,5 +1,7 @@
 #include "corpus.hpp"
 #include "cuda_backend.hpp"
+#include "gdn.hpp"
+#include "gdn_quant.hpp"
 #include "laerc.hpp"
 #include "laerc_v2.hpp"
 #include "laerc_v2_quant.hpp"
@@ -18,14 +20,15 @@ using namespace ngrc;
 
 static void usage(const char* prog) {
     printf("Usage:\n");
-    printf("  %s tokenize <data.txt> [options] --out <tokens.bin>\n", prog);
+    printf("  %s tokenize <data.txt> [--tokenizer <tokens|model.bin>] [options] --out <tokens.bin>\n", prog);
     printf("  %s train    <data.txt|tokens.bin> [options]\n", prog);
-    printf("  %s quantize <laerc_v2.bin> [--q4|--q8] --out <model_q.bin>\n", prog);
-    printf("  %s chat     <model.bin> [--threads N]\n", prog);
+    printf("  %s quantize <model.bin> [--q4|--q8] --out <model_q.bin>\n", prog);
+    printf("  %s chat     <model.bin> [--threads N] [--raw] [--temp F] [--len N] [--stop STR]\n", prog);
     printf("  %s info     <model.bin|tokens.bin>\n", prog);
     printf("\nCommon options:\n");
     printf("  --bpe-size N     размер BPE-словаря (default 2000)\n");
     printf("  --bpe-bytes N    сколько байт для обучения BPE (default 1048576)\n");
+    printf("  --tokenizer PATH взять готовый BPE-словарь из TOK1/модели (для tokenize)\n");
     printf("  --k N            глубина памяти (default 4)\n");
     printf("  --p N            1 = без квадратов, 2 = с квадратами (default 1 for LAERC, 2 for NGRC)\n");
     printf("  --d N            размерность эмбеддинга (default 32 for LAERC, 128 for NGRC)\n");
@@ -63,9 +66,23 @@ static void usage(const char* prog) {
     printf("  --delta-eta F    шаг записи Delta-памяти (default 0.5)\n");
     printf("  --prime N        шагов прогрева резервуара (default 64)\n");
     printf("  --freeze-embed   заморозить эмбеддинги после SVD (без локального обновления)\n");
-    printf("  --resume PATH    продолжить обучение / SFT из чекпоинта LAE3\n");
+    printf("  --resume PATH    продолжить обучение / SFT из чекпоинта LAE3 или GDN1\n");
     printf("  --gpus N         число CUDA GPU (default 0 = все доступные, например 2x T4)\n");
     printf("  --grad-accum N   микро-шагов накопления градиента на шаг AdamW (default 1)\n");
+    printf("\nMode LAERC v3 (Multi-Head Gated DeltaNet, O(1) память контекста, флаг --v3):\n");
+    printf("  --v3             включить LAERC v3 (формат GDN1, квантизация GDQ1)\n");
+    printf("  --d N            размерность модели d_model (default 512)\n");
+    printf("  --layers N       число блоков Gated DeltaNet (default 10)\n");
+    printf("  --heads N        число голов DeltaNet (default 8, d_model %% heads == 0)\n");
+    printf("  --d-ff N         промежуточная размерность SwiGLU (default 1408)\n");
+    printf("  --conv-k N       размер ядра causal Conv1d (default 4)\n");
+    printf("  --no-tie         не разделять веса эмбеддингов и LM head\n");
+    printf("  --seq-len N      длина чанка BPTT на поток (default 256)\n");
+    printf("  --reset-str STR  сбрасывать рекуррентное состояние после строки (например '<|end|>')\n");
+    printf("  --sft-mask       считать loss только на ответах Assistant (для SFT)\n");
+    printf("  --user-prefix S  префикс реплики пользователя для SFT-маски/чата (default 'User:')\n");
+    printf("  --asst-prefix S  префикс ответа ассистента для SFT-маски/чата (default 'Assistant:')\n");
+    printf("  --save-every N   периодичность сохранения чекпоинта (default 5000, 0 = off)\n");
 }
 
 template <typename SaveFn>
@@ -108,6 +125,41 @@ static bool match_chat_arg(const std::string& line, const char* cmd, std::string
     if (pos >= line.size()) return false;
     out_val = line.substr(pos);
     return true;
+}
+
+static BPETokenizer load_tokenizer_from_file(const std::string& path) {
+    FileGuard guard(fopen(path.c_str(), "rb"));
+    if (!guard) throw std::runtime_error("cannot open tokenizer source: " + path);
+    char magic[4] = {};
+    read_exact(guard.get(), magic, 4);
+    if (fseeko(guard.get(), 0, SEEK_SET) != 0) throw std::runtime_error("fseeko failed");
+
+    BPETokenizer tok;
+    if (memcmp(magic, "TOK1", 4) == 0) {
+        if (fseeko(guard.get(), 16, SEEK_SET) != 0) throw std::runtime_error("fseeko failed");
+        tok.load(guard.get());
+    } else if (memcmp(magic, "GDN1", 4) == 0) {
+        GDNModel m;
+        GDNModel::load(guard.get(), m, tok);
+    } else if (memcmp(magic, "GDQ1", 4) == 0) {
+        GDNQuantModel m;
+        GDNQuantModel::load(guard.get(), m, tok);
+    } else if (memcmp(magic, "LAE3", 4) == 0) {
+        LAERCv2Model m;
+        LAERCv2Model::load(guard.get(), m, tok);
+    } else if (memcmp(magic, "LAQ1", 4) == 0) {
+        LAERCv2QuantModel m;
+        LAERCv2QuantModel::load(guard.get(), m, tok);
+    } else if (memcmp(magic, "LAE2", 4) == 0) {
+        LAERCModel m;
+        LAERCModel::load(guard.get(), m, tok);
+    } else if (memcmp(magic, "NGR3", 4) == 0) {
+        NGRCModel m;
+        NGRCModel::load(guard.get(), m, tok);
+    } else {
+        throw std::runtime_error("cannot extract tokenizer from unknown file format: " + path);
+    }
+    return tok;
 }
 
 template <typename PredictFn>
@@ -349,6 +401,228 @@ static void run_v2_chat_loop(const ModelT& model, const BPETokenizer& tok, Threa
     }
 }
 
+struct GdnChatOptions {
+    bool raw_mode = false;
+    float temp = 0.7f;
+    float top_p = 0.9f;
+    int top_k = 40;
+    float rep_penalty = 1.12f;
+    int gen_len = 256;
+    std::string stop_str;
+    std::string user_prefix = "User:";
+    std::string asst_prefix = "Assistant:";
+};
+
+template <typename ModelT, typename ScratchT>
+static void run_gdn_chat_loop(
+    const ModelT& model,
+    const BPETokenizer& tok,
+    ThreadPool& pool,
+    const GdnChatOptions& opts)
+{
+    RNG rng(12345);
+    std::string line;
+    SamplingConfig sampling;
+    sampling.temperature = opts.temp;
+    sampling.top_p       = opts.top_p;
+    sampling.top_k       = opts.top_k;
+    sampling.rep_penalty = opts.rep_penalty;
+    int gen_len          = opts.gen_len;
+    bool raw_mode        = opts.raw_mode;
+    std::string custom_stop = opts.stop_str;
+    std::string user_prefix = opts.user_prefix;
+    std::string asst_prefix = opts.asst_prefix;
+    std::vector<int32_t> history;
+
+    GDNState state;
+    state.init(model.cfg);
+    ScratchT scratch;
+    scratch.init(model.cfg);
+
+    bool first_turn = true;
+    bool user_prefix_fed = false;
+    double state_mb = static_cast<double>(state.memory_bytes()) / (1024.0 * 1024.0);
+
+    printf("[chat] O(1) recurrent state: %.2f MB | mode: %s\n",
+           state_mb, raw_mode ? "raw" : "chat (User:/Assistant:)");
+    printf("[chat] commands: /mode=chat|raw /temp=X /topp=X /topk=N /rep=X /len=N /stop=STR|off /reset /quit\n");
+    printf("[chat] sampling: temp=%g top_p=%g top_k=%d rep=%g len=%d\n",
+           sampling.temperature, sampling.top_p, sampling.top_k, sampling.rep_penalty, gen_len);
+
+    while (true) {
+        printf(raw_mode ? "> " : "User> ");
+        fflush(stdout);
+        if (!std::getline(std::cin, line)) break;
+        if (line.empty() || line == "/quit") break;
+        if (line == "/reset") {
+            state.reset();
+            history.clear();
+            first_turn = true;
+            user_prefix_fed = false;
+            printf("[chat] GDN recurrent state & context reset\n");
+            continue;
+        }
+        std::string cmd_val;
+        if (match_chat_arg(line, "/mode", cmd_val)) {
+            if (cmd_val == "raw") {
+                raw_mode = true;
+                state.reset();
+                history.clear();
+                first_turn = true;
+                user_prefix_fed = false;
+                printf("[chat] mode=raw (state reset)\n");
+            } else if (cmd_val == "chat") {
+                raw_mode = false;
+                state.reset();
+                history.clear();
+                first_turn = true;
+                user_prefix_fed = false;
+                printf("[chat] mode=chat (state reset)\n");
+            } else {
+                printf("[chat] expected /mode=chat or /mode=raw\n");
+            }
+            continue;
+        }
+        if (match_chat_arg(line, "/temp", cmd_val)) {
+            sampling.temperature = std::stof(cmd_val);
+            printf("[chat] temp=%g\n", sampling.temperature);
+            continue;
+        }
+        if (match_chat_arg(line, "/topp", cmd_val)) {
+            sampling.top_p = std::stof(cmd_val);
+            printf("[chat] top_p=%g\n", sampling.top_p);
+            continue;
+        }
+        if (match_chat_arg(line, "/topk", cmd_val)) {
+            sampling.top_k = std::max(0, std::stoi(cmd_val));
+            printf("[chat] top_k=%d\n", sampling.top_k);
+            continue;
+        }
+        if (match_chat_arg(line, "/rep", cmd_val)) {
+            sampling.rep_penalty = std::max(1.0f, std::stof(cmd_val));
+            printf("[chat] rep_penalty=%g\n", sampling.rep_penalty);
+            continue;
+        }
+        if (match_chat_arg(line, "/len", cmd_val)) {
+            gen_len = std::max(1, std::stoi(cmd_val));
+            printf("[chat] len=%d\n", gen_len);
+            continue;
+        }
+        if (match_chat_arg(line, "/stop", cmd_val)) {
+            custom_stop = (cmd_val == "off") ? std::string() : unescape_stop(cmd_val);
+            printf("[chat] stop=%s\n", custom_stop.empty() ? "off" : cmd_val.c_str());
+            continue;
+        }
+
+        std::string prompt_text;
+        if (raw_mode) {
+            prompt_text = line;
+        } else {
+            if (user_prefix_fed) {
+                prompt_text = " " + line + "\n" + asst_prefix;
+            } else {
+                prompt_text = (first_turn ? std::string() : std::string("\n"))
+                            + user_prefix + " " + line + "\n" + asst_prefix;
+            }
+        }
+
+        auto prompt_ids = tok.encode(prompt_text);
+        if (prompt_ids.empty()) continue;
+
+        auto t_prefill0 = std::chrono::steady_clock::now();
+        history.insert(history.end(), prompt_ids.begin(), prompt_ids.end());
+        for (size_t idx = 0; idx + 1 < prompt_ids.size(); ++idx) {
+            model.feed_token_only(prompt_ids[idx], state, scratch, &pool);
+        }
+
+        std::vector<std::string> stops;
+        const std::string end_stop = "<|end|>";
+        const std::string turn_stop = "\n" + user_prefix;
+        if (!raw_mode) {
+            stops.push_back(end_stop);
+            stops.push_back(turn_stop);
+        }
+        if (!custom_stop.empty()) stops.push_back(custom_stop);
+
+        size_t max_stop_len = 0;
+        for (const auto& s : stops) max_stop_len = std::max(max_stop_len, s.size());
+
+        int32_t cur_tok = prompt_ids.back();
+        std::string generated;
+        size_t printed = 0;
+        bool hit_stop = false;
+        std::string matched_stop;
+        bool stripped_lead_space = raw_mode;
+        int gen_tokens = 0;
+
+        auto emit_slice = [&](size_t end_pos) {
+            while (printed < end_pos) {
+                if (!stripped_lead_space) {
+                    stripped_lead_space = true;
+                    if (generated[printed] == ' ') {
+                        ++printed;
+                        continue;
+                    }
+                }
+                fwrite(generated.data() + printed, 1, end_pos - printed, stdout);
+                fflush(stdout);
+                printed = end_pos;
+            }
+        };
+
+        auto t_gen0 = std::chrono::steady_clock::now();
+        for (int step = 0; step < gen_len; ++step) {
+            int nxt = model.step_and_predict(cur_tok, state, scratch, sampling, &history, &rng, &pool);
+            history.push_back(nxt);
+            cur_tok = nxt;
+            gen_tokens++;
+
+            generated += tok.decode(nxt);
+            if (!stops.empty()) {
+                size_t best_found = std::string::npos;
+                for (const auto& stp : stops) {
+                    size_t pos = generated.find(stp);
+                    if (pos != std::string::npos && pos < best_found) {
+                        best_found = pos;
+                        matched_stop = stp;
+                    }
+                }
+                if (best_found != std::string::npos) {
+                    if (best_found > printed) emit_slice(best_found);
+                    hit_stop = true;
+                    break;
+                }
+                size_t safe = (generated.size() >= max_stop_len)
+                                  ? (generated.size() - max_stop_len + 1)
+                                  : 0;
+                if (safe > printed) emit_slice(safe);
+            } else {
+                if (generated.size() > printed) emit_slice(generated.size());
+            }
+        }
+
+        model.feed_token_only(cur_tok, state, scratch, &pool);
+        if (!hit_stop && generated.size() > printed) emit_slice(generated.size());
+
+        auto t_gen1 = std::chrono::steady_clock::now();
+        double gen_sec = std::chrono::duration<double>(t_gen1 - t_gen0).count();
+        double prefill_ms = std::chrono::duration<double, std::milli>(t_gen0 - t_prefill0).count();
+        double tok_s = (gen_sec > 1e-6) ? (static_cast<double>(gen_tokens) / gen_sec) : 0.0;
+        printf("\n[%.1f tok/s | %d tok | prefill %.0f ms]\n", tok_s, gen_tokens, prefill_ms);
+        fflush(stdout);
+
+        first_turn = false;
+        user_prefix_fed = (!raw_mode && hit_stop && matched_stop == turn_stop &&
+                           generated.size() >= turn_stop.size() &&
+                           generated.compare(generated.size() - turn_stop.size(), turn_stop.size(), turn_stop) == 0);
+
+        size_t max_hist = static_cast<size_t>(std::max(256, sampling.rep_window * 2));
+        if (history.size() > max_hist) {
+            history.erase(history.begin(), history.end() - static_cast<ptrdiff_t>(max_hist));
+        }
+    }
+}
+
 static bool resolve_use_cuda(const std::string& device_mode) {
     if (device_mode == "cpu") return false;
     if (device_mode == "auto") return cuda::is_available();
@@ -378,6 +652,7 @@ static int run_main(int argc, char** argv) {
         int bpe_bytes = 1 << 20;
         int threads = 0;
         std::string out_path = "tokens.bin";
+        std::string tokenizer_path;
 
         for (int idx = 3; idx < argc; ++idx) {
             std::string opt = argv[idx];
@@ -387,6 +662,7 @@ static int run_main(int argc, char** argv) {
             };
             if      (opt == "--bpe-size")  bpe_size  = std::stoi(next());
             else if (opt == "--bpe-bytes") bpe_bytes = std::stoi(next());
+            else if (opt == "--tokenizer") tokenizer_path = next();
             else if (opt == "--threads")   threads   = std::stoi(next());
             else if (opt == "--out")       out_path  = next();
             else throw std::runtime_error("unknown option " + opt);
@@ -394,7 +670,12 @@ static int run_main(int argc, char** argv) {
 
         ThreadPool pool(threads);
         printf("[tokenize] using %d CPU thread(s)\n", pool.num_threads());
-        tokenize_file_to_bin(data_path, out_path, bpe_size, bpe_bytes, pool);
+        if (!tokenizer_path.empty()) {
+            BPETokenizer tok = load_tokenizer_from_file(tokenizer_path);
+            tokenize_file_with_existing_tokenizer(data_path, out_path, tok, pool);
+        } else {
+            tokenize_file_to_bin(data_path, out_path, bpe_size, bpe_bytes, pool);
+        }
         return 0;
     }
 
@@ -423,14 +704,30 @@ static int run_main(int argc, char** argv) {
         FileGuard guard(fopen(in_path.c_str(), "rb"));
         if (!guard) throw std::runtime_error("cannot open " + in_path);
         int64_t in_bytes = file_size_bytes(guard.get());
+        char magic[4] = {};
+        read_exact(guard.get(), magic, 4);
+        if (fseeko(guard.get(), 0, SEEK_SET) != 0) throw std::runtime_error("fseeko failed");
 
-        LAERCv2Model fp_model;
-        BPETokenizer tok;
-        LAERCv2Model::load(guard.get(), fp_model, tok);
-        guard.close();
-
-        LAERCv2QuantModel q_model = LAERCv2QuantModel::quantize_from(fp_model, qtype);
-        save_atomic(out_path, [&](FILE* f) { q_model.save(f, tok); });
+        const char* qname = (qtype == QuantType::Q8_0) ? "Q8_0" : "Q4_0";
+        if (memcmp(magic, "GDN1", 4) == 0) {
+            GDNModel fp_model;
+            BPETokenizer tok;
+            GDNModel::load(guard.get(), fp_model, tok);
+            guard.close();
+            GDNQuantModel q_model = GDNQuantModel::quantize_from(fp_model, qtype);
+            save_atomic(out_path, [&](FILE* f) { q_model.save(f, tok); });
+            qname = q_model.quant_name();
+        } else if (memcmp(magic, "LAE3", 4) == 0) {
+            LAERCv2Model fp_model;
+            BPETokenizer tok;
+            LAERCv2Model::load(guard.get(), fp_model, tok);
+            guard.close();
+            LAERCv2QuantModel q_model = LAERCv2QuantModel::quantize_from(fp_model, qtype);
+            save_atomic(out_path, [&](FILE* f) { q_model.save(f, tok); });
+            qname = q_model.quant_name();
+        } else {
+            throw std::runtime_error("quantize supports GDN1 (LAERC v3) and LAE3 (LAERC v2) models");
+        }
 
         FileGuard out_g(fopen(out_path.c_str(), "rb"));
         int64_t out_bytes = out_g ? file_size_bytes(out_g.get()) : 0;
@@ -439,7 +736,7 @@ static int run_main(int argc, char** argv) {
         double ratio  = (out_bytes > 0) ? (static_cast<double>(in_bytes) / out_bytes) : 0.0;
         double sec    = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         printf("[quantize] %s (%.2f MB) -> %s (%s, %.2f MB, %.2fx smaller) in %.2fs [simd: %s]\n",
-               in_path.c_str(), in_mb, out_path.c_str(), q_model.quant_name(),
+               in_path.c_str(), in_mb, out_path.c_str(), qname,
                out_mb, ratio, sec, quant_simd_backend_name());
         return 0;
     }
@@ -453,6 +750,7 @@ static int run_main(int argc, char** argv) {
         std::string device_mode = "auto";
         bool use_mlp = false;
         bool use_v2 = false;
+        bool use_v3 = false;
         bool batch_set = false;
         bool lr_set = false;
         bool wd_set = false;
@@ -460,15 +758,22 @@ static int run_main(int argc, char** argv) {
         bool freeze_embed_set = false;
         LAERCConfig laerc_cfg;
         LAERCv2Config v2_cfg;
+        GDNConfig v3_cfg;
         NGRCConfig ngrc_cfg;
         std::string out_path = "model.bin";
         std::string resume_path;
+        std::string reset_str;
+        bool sft_mask = false;
+        std::string user_prefix = "User:";
+        std::string asst_prefix = "Assistant:";
         int steps = 50000;
         int batch = 8;
+        int seq_len = 256;
         int grad_accum = 1;
         int requested_gpus = 0;
         int prime_steps = 64;
         int log_every = 100;
+        int save_every = 5000;
         int warmup_steps = 500;
         float min_lr = -1.0f;
         float val_split = 0.02f;
@@ -486,7 +791,7 @@ static int run_main(int argc, char** argv) {
             else if (opt == "--bpe-bytes")   bpe_bytes    = std::stoi(next());
             else if (opt == "--k")           { int val = std::stoi(next()); ngrc_cfg.k = laerc_cfg.k = v2_cfg.local_k = val; }
             else if (opt == "--p")           { ngrc_cfg.p = laerc_cfg.p = std::stoi(next()); }
-            else if (opt == "--d")           { int val = std::stoi(next()); ngrc_cfg.d_model = laerc_cfg.d_model = v2_cfg.d_embed = val; }
+            else if (opt == "--d")           { int val = std::stoi(next()); ngrc_cfg.d_model = laerc_cfg.d_model = v2_cfg.d_embed = v3_cfg.d_model = val; }
             else if (opt == "--svd-window")  { int val = std::stoi(next()); ngrc_cfg.svd_window = laerc_cfg.svd_window = v2_cfg.svd_window = val; }
             else if (opt == "--svd-tokens")  { int val = std::stoi(next()); ngrc_cfg.svd_tokens = laerc_cfg.svd_tokens = v2_cfg.svd_tokens = val; }
             else if (opt == "--threads")     threads      = std::stoi(next());
@@ -496,24 +801,34 @@ static int run_main(int argc, char** argv) {
             else if (opt == "--out")         out_path     = next();
             else if (opt == "--mlp")         use_mlp      = true;
             else if (opt == "--v2")          use_v2       = true;
+            else if (opt == "--v3")          use_v3       = true;
             else if (opt == "--mlp-hidden")  laerc_cfg.mlp_hidden = std::stoi(next());
-            else if (opt == "--layers")      v2_cfg.num_layers = std::stoi(next());
+            else if (opt == "--layers")      { int val = std::stoi(next()); v2_cfg.num_layers = v3_cfg.num_layers = val; }
             else if (opt == "--d-hidden")    v2_cfg.d_hidden = std::stoi(next());
-            else if (opt == "--d-ff")        v2_cfg.d_ff = std::stoi(next());
+            else if (opt == "--d-ff")        { int val = std::stoi(next()); v2_cfg.d_ff = v3_cfg.d_ff = val; }
+            else if (opt == "--heads")       v3_cfg.num_heads = std::stoi(next());
+            else if (opt == "--conv-k")      v3_cfg.conv_kernel = std::stoi(next());
+            else if (opt == "--no-tie")      v3_cfg.tie_weights = 0;
+            else if (opt == "--seq-len")     seq_len      = std::stoi(next());
+            else if (opt == "--reset-str")   reset_str    = unescape_stop(next());
+            else if (opt == "--sft-mask")    sft_mask     = true;
+            else if (opt == "--user-prefix") user_prefix  = unescape_stop(next());
+            else if (opt == "--asst-prefix") asst_prefix  = unescape_stop(next());
+            else if (opt == "--save-every")  save_every   = std::stoi(next());
             else if (opt == "--scales")      v2_cfg.num_scales = std::stoi(next());
             else if (opt == "--delta-dim")   v2_cfg.delta_dim = std::stoi(next());
             else if (opt == "--delta-gamma") v2_cfg.delta_gamma = std::stof(next());
             else if (opt == "--delta-eta")   v2_cfg.delta_eta = std::stof(next());
             else if (opt == "--prime")       prime_steps = std::stoi(next());
             else if (opt == "--freeze-embed") { v2_cfg.train_embed = 0; freeze_embed_set = true; }
-            else if (opt == "--resume")      { resume_path = next(); use_v2 = true; }
+            else if (opt == "--resume")      { resume_path = next(); }
             else if (opt == "--gpus")        requested_gpus = std::stoi(next());
             else if (opt == "--grad-accum")  grad_accum = std::stoi(next());
-            else if (opt == "--lr")          { float val = std::stof(next()); laerc_cfg.lr = v2_cfg.lr = val; lr_set = true; }
+            else if (opt == "--lr")          { float val = std::stof(next()); laerc_cfg.lr = v2_cfg.lr = v3_cfg.lr = val; lr_set = true; }
             else if (opt == "--min-lr")      min_lr       = std::stof(next());
             else if (opt == "--warmup")      warmup_steps = std::stoi(next());
-            else if (opt == "--wd")          { float val = std::stof(next()); laerc_cfg.wd = v2_cfg.wd = val; wd_set = true; }
-            else if (opt == "--clip")        { float val = std::stof(next()); laerc_cfg.clip_norm = v2_cfg.clip_norm = val; clip_set = true; }
+            else if (opt == "--wd")          { float val = std::stof(next()); laerc_cfg.wd = v2_cfg.wd = v3_cfg.wd = val; wd_set = true; }
+            else if (opt == "--clip")        { float val = std::stof(next()); laerc_cfg.clip_norm = v2_cfg.clip_norm = v3_cfg.clip_norm = val; clip_set = true; }
             else if (opt == "--steps")       steps        = std::stoi(next());
             else if (opt == "--batch")       { batch = std::stoi(next()); batch_set = true; }
             else if (opt == "--val-split")   val_split    = std::stof(next());
@@ -524,16 +839,39 @@ static int run_main(int argc, char** argv) {
             else throw std::runtime_error("unknown option " + opt);
         }
 
-        if (use_mlp && use_v2) throw std::runtime_error("cannot specify both --mlp and --v2");
+        if (!resume_path.empty()) {
+            FileGuard rpeek(fopen(resume_path.c_str(), "rb"));
+            if (!rpeek) throw std::runtime_error("cannot open resume checkpoint: " + resume_path);
+            char rmagic[4] = {};
+            read_exact(rpeek.get(), rmagic, 4);
+            if (memcmp(rmagic, "GDN1", 4) == 0) {
+                if (use_v2 || use_mlp) throw std::runtime_error("checkpoint is GDN1 (--v3), conflicts with --v2/--mlp");
+                use_v3 = true;
+            } else if (memcmp(rmagic, "LAE3", 4) == 0) {
+                if (use_v3 || use_mlp) throw std::runtime_error("checkpoint is LAE3 (--v2), conflicts with --v3/--mlp");
+                use_v2 = true;
+            } else {
+                throw std::runtime_error("unsupported --resume checkpoint format (expected GDN1 or LAE3)");
+            }
+        }
+
+        int mode_count = (use_mlp ? 1 : 0) + (use_v2 ? 1 : 0) + (use_v3 ? 1 : 0);
+        if (mode_count > 1) throw std::runtime_error("cannot combine --mlp, --v2, and --v3");
+        if (use_v3 && !batch_set) batch = 16;
         if (use_v2 && !batch_set) batch = 32;
         if (batch <= 0) throw std::runtime_error("--batch must be > 0");
+        if (seq_len <= 0) throw std::runtime_error("--seq-len must be > 0");
         if (grad_accum <= 0) throw std::runtime_error("--grad-accum must be > 0");
         if (requested_gpus < 0) throw std::runtime_error("--gpus must be >= 0");
         if (steps <= 0) throw std::runtime_error("--steps must be > 0");
         if (prime_steps < 0) throw std::runtime_error("--prime must be >= 0");
         if (log_every <= 0) throw std::runtime_error("--log-every must be > 0");
+        if (save_every < 0) throw std::runtime_error("--save-every must be >= 0");
         if (val_split < 0.0f || val_split >= 0.5f) throw std::runtime_error("--val-split must be in [0, 0.5)");
-        if (min_lr < 0.0f) min_lr = (use_v2 ? v2_cfg.lr : laerc_cfg.lr) * 0.05f;
+        if (min_lr < 0.0f) {
+            min_lr = use_v3 ? (v3_cfg.lr * 0.1f)
+                            : ((use_v2 ? v2_cfg.lr : laerc_cfg.lr) * 0.05f);
+        }
         warmup_steps = std::max(0, std::min(warmup_steps, steps / 2));
 
         bool use_cuda = resolve_use_cuda(device_mode);
@@ -545,7 +883,165 @@ static int run_main(int argc, char** argv) {
         BPETokenizer tok;
         std::vector<int32_t> ids;
 
-        if (use_v2) {
+        if (use_v3) {
+            GDNModel model;
+            if (!resume_path.empty()) {
+                FileGuard rguard(fopen(resume_path.c_str(), "rb"));
+                if (!rguard) throw std::runtime_error("cannot open resume checkpoint: " + resume_path);
+                GDNModel::load(rguard.get(), model, tok);
+                rguard.close();
+
+                if (lr_set)   model.cfg.lr        = v3_cfg.lr;
+                if (wd_set)   model.cfg.wd        = v3_cfg.wd;
+                if (clip_set) model.cfg.clip_norm = v3_cfg.clip_norm;
+                v3_cfg = model.cfg;
+                model.reset_optimizer();
+
+                printf("[gdn-v3] resumed checkpoint: %s (vocab=%d, params=%.2fM)\n",
+                       resume_path.c_str(), tok.vocab_size(),
+                       static_cast<double>(model.param_count()) / 1e6);
+                load_corpus_with_tokenizer(data_path, tok, pool, ids);
+            } else {
+                load_corpus_auto(data_path, bpe_size, bpe_bytes, pool, tok, ids);
+                v3_cfg.vocab_size = tok.vocab_size();
+                v3_cfg.validate();
+                model.cfg = v3_cfg;
+                RNG rng(seed);
+                model.init_weights(rng);
+            }
+
+            std::vector<uint8_t> reset_flags;
+            std::vector<uint8_t> loss_mask;
+            if (!reset_str.empty() || sft_mask) {
+                build_corpus_masks(ids, tok, reset_str, sft_mask,
+                                   user_prefix, asst_prefix, reset_flags, loss_mask);
+            }
+            const std::vector<uint8_t>* reset_ptr = reset_flags.empty() ? nullptr : &reset_flags;
+            const std::vector<uint8_t>* mask_ptr  = loss_mask.empty()   ? nullptr : &loss_mask;
+
+            int total_tokens = static_cast<int>(ids.size());
+            int train_tokens = total_tokens;
+            int val_start = 0;
+            int val_end = 0;
+            if (val_split > 0.0f && total_tokens >= seq_len * 4) {
+                int split_idx = static_cast<int>(static_cast<double>(total_tokens) * (1.0 - val_split));
+                if (split_idx > seq_len * 2 && (total_tokens - split_idx) > seq_len + 4) {
+                    train_tokens = split_idx;
+                    val_start = split_idx;
+                    val_end = total_tokens;
+                }
+            }
+            int train_start = 0;
+            int train_end = train_tokens - 1;
+            if (train_end - train_start < std::max(4, seq_len)) {
+                throw std::runtime_error("corpus too short for LAERC v3 (--seq-len exceeds train split)");
+            }
+
+            size_t params = model.param_count();
+            double fp32_mb  = static_cast<double>(params * sizeof(float)) / (1024.0 * 1024.0);
+            double state_mb = static_cast<double>(model.state_bytes()) / (1024.0 * 1024.0);
+            int64_t tok_per_step = static_cast<int64_t>(batch) * seq_len * grad_accum;
+            printf("[gdn-v3] d=%d, heads=%d (dh=%d), layers=%d, d_ff=%d, conv_k=%d, tie=%d, O(1) state=%.2f MB\n",
+                   v3_cfg.d_model, v3_cfg.num_heads, v3_cfg.head_dim(),
+                   v3_cfg.num_layers, v3_cfg.d_ff, v3_cfg.conv_kernel,
+                   v3_cfg.tie_weights, state_mb);
+            printf("[gdn-v3] params=%.2fM (~%.1f MB fp32), steps=%d, batch=%d x seq=%d x accum=%d (%lld tok/step), lr=%g->%g (warmup=%d), train_tok=%d, val_tok=%d\n",
+                   static_cast<double>(params) / 1e6, fp32_mb,
+                   steps, batch, seq_len, grad_accum, static_cast<long long>(tok_per_step),
+                   v3_cfg.lr, min_lr, warmup_steps,
+                   train_tokens, (val_end > val_start) ? (val_end - val_start) : 0);
+            fflush(stdout);
+
+            int val_streams = std::max(1, std::min(batch, 16));
+            double ema_loss = 0.0;
+            float best_val_loss = 1e30f;
+            auto t_train0 = std::chrono::steady_clock::now();
+
+            if (use_cuda) {
+                cuda::GdnGpuTrainer trainer(
+                    model, ids, reset_ptr, mask_ptr,
+                    train_start, train_end, batch, seq_len, seed, requested_gpus, grad_accum);
+                printf("[gdn-v3-gpu] active GPUs: %d | streams/step: %d x seq %d x accum %d\n",
+                       trainer.num_gpus(), batch, seq_len, grad_accum);
+                fflush(stdout);
+                int steps_since_log = 0;
+
+                for (int step = 1; step <= steps; ++step) {
+                    float cur_lr = cosine_lr_schedule(step, steps, v3_cfg.lr, min_lr, warmup_steps);
+                    trainer.train_step(cur_lr);
+                    steps_since_log++;
+
+                    if (step % log_every == 0 || step == 1 || step == steps) {
+                        float avg_loss = trainer.fetch_and_reset_loss(steps_since_log);
+                        steps_since_log = 0;
+                        ema_loss = (step == 1) ? static_cast<double>(avg_loss)
+                                               : (0.9 * ema_loss + 0.1 * static_cast<double>(avg_loss));
+                        double elapsed = std::chrono::duration<double>(
+                            std::chrono::steady_clock::now() - t_train0).count();
+                        double sps = (elapsed > 0.0) ? (step / elapsed) : 0.0;
+                        double tps = sps * static_cast<double>(tok_per_step);
+                        printf("[gdn-v3-gpu] step %6d  lr %.2e  loss %.4f  ema %.4f  ppl %.2f  (%.2f steps/s, %.1fk tok/s)\n",
+                               step, cur_lr, avg_loss, ema_loss, std::exp(ema_loss), sps, tps / 1000.0);
+                        fflush(stdout);
+                    }
+                    if (val_end > val_start && val_every > 0 &&
+                        (step % val_every == 0 || step == steps)) {
+                        float val_loss = trainer.eval_bptt_loss(val_start, val_end, val_streams, seq_len);
+                        bool is_best = val_loss < best_val_loss;
+                        if (is_best) best_val_loss = val_loss;
+                        printf("[gdn-v3-gpu] step %6d  VAL loss %.4f  VAL ppl %.2f%s\n",
+                               step, val_loss, std::exp(val_loss), is_best ? "  *best*" : "");
+                        fflush(stdout);
+                    }
+                    if (save_every > 0 && step % save_every == 0 && step < steps) {
+                        trainer.download_weights(model);
+                        save_atomic(out_path, [&](FILE* f) { model.save(f, tok); });
+                        printf("[gdn-v3-gpu] checkpoint saved -> %s\n", out_path.c_str());
+                        fflush(stdout);
+                    }
+                }
+                trainer.download_weights(model);
+            } else {
+                GDNModel::CpuBpttWorkspace ws;
+                ws.init(v3_cfg, pool.num_threads(), batch, seq_len, train_start, train_end, seed);
+
+                for (int step = 1; step <= steps; ++step) {
+                    float cur_lr = cosine_lr_schedule(step, steps, v3_cfg.lr, min_lr, warmup_steps);
+                    float loss = model.train_step_bptt(ids, reset_ptr, mask_ptr, ws, pool, cur_lr, grad_accum);
+                    ema_loss = (step == 1) ? static_cast<double>(loss)
+                                           : (0.9 * ema_loss + 0.1 * static_cast<double>(loss));
+
+                    if (step % log_every == 0 || step == 1 || step == steps) {
+                        double elapsed = std::chrono::duration<double>(
+                            std::chrono::steady_clock::now() - t_train0).count();
+                        double sps = (elapsed > 0.0) ? (step / elapsed) : 0.0;
+                        double tps = sps * static_cast<double>(tok_per_step);
+                        printf("[gdn-v3] step %6d  lr %.2e  loss %.4f  ema %.4f  ppl %.2f  (%.2f steps/s, %.1fk tok/s)\n",
+                               step, cur_lr, loss, ema_loss, std::exp(ema_loss), sps, tps / 1000.0);
+                        fflush(stdout);
+                    }
+                    if (val_end > val_start && val_every > 0 &&
+                        (step % val_every == 0 || step == steps)) {
+                        float val_loss = model.eval_bptt_loss(
+                            ids, reset_ptr, mask_ptr, val_start, val_end, val_streams, seq_len, pool);
+                        bool is_best = val_loss < best_val_loss;
+                        if (is_best) best_val_loss = val_loss;
+                        printf("[gdn-v3] step %6d  VAL loss %.4f  VAL ppl %.2f%s\n",
+                               step, val_loss, std::exp(val_loss), is_best ? "  *best*" : "");
+                        fflush(stdout);
+                    }
+                    if (save_every > 0 && step % save_every == 0 && step < steps) {
+                        save_atomic(out_path, [&](FILE* f) { model.save(f, tok); });
+                        printf("[gdn-v3] checkpoint saved -> %s\n", out_path.c_str());
+                        fflush(stdout);
+                    }
+                }
+            }
+
+            save_atomic(out_path, [&](FILE* f) { model.save(f, tok); });
+            printf("[main] saved %s\n", out_path.c_str());
+            return 0;
+        } else if (use_v2) {
             LAERCv2Model model;
             if (!resume_path.empty()) {
                 FileGuard rguard(fopen(resume_path.c_str(), "rb"));
@@ -854,11 +1350,24 @@ static int run_main(int argc, char** argv) {
     if (mode == "chat") {
         std::string model_path = argv[2];
         int threads = 0;
+        GdnChatOptions chat_opts;
         for (int idx = 3; idx < argc; ++idx) {
             std::string opt = argv[idx];
-            if (opt == "--threads" && idx + 1 < argc) {
-                threads = std::stoi(argv[++idx]);
-            } else {
+            auto next = [&]() -> std::string {
+                if (idx + 1 >= argc) throw std::runtime_error("missing value for " + opt);
+                return argv[++idx];
+            };
+            if      (opt == "--threads")     threads = std::stoi(next());
+            else if (opt == "--raw")         chat_opts.raw_mode = true;
+            else if (opt == "--temp")        chat_opts.temp = std::stof(next());
+            else if (opt == "--topp")        chat_opts.top_p = std::stof(next());
+            else if (opt == "--topk")        chat_opts.top_k = std::max(0, std::stoi(next()));
+            else if (opt == "--rep")         chat_opts.rep_penalty = std::max(1.0f, std::stof(next()));
+            else if (opt == "--len")         chat_opts.gen_len = std::max(1, std::stoi(next()));
+            else if (opt == "--stop")        chat_opts.stop_str = unescape_stop(next());
+            else if (opt == "--user-prefix") chat_opts.user_prefix = unescape_stop(next());
+            else if (opt == "--asst-prefix") chat_opts.asst_prefix = unescape_stop(next());
+            else {
                 throw std::runtime_error("unknown option " + opt);
             }
         }
@@ -872,7 +1381,28 @@ static int run_main(int argc, char** argv) {
         if (fseeko(guard.get(), 0, SEEK_SET) != 0) throw std::runtime_error("fseeko failed");
 
         BPETokenizer tok;
-        if (memcmp(magic, "LAQ1", 4) == 0) {
+        if (memcmp(magic, "GDQ1", 4) == 0) {
+            GDNQuantModel model;
+            GDNQuantModel::load(guard.get(), model, tok);
+            guard.close();
+            printf("[chat] format: LAERC v3 Gated DeltaNet Quantized (GDQ1 %s, %s), vocab=%d d=%d heads=%d (dh=%d) layers=%d ff=%d conv_k=%d tie=%d params=%.2fM threads=%d\n",
+                   model.quant_name(), quant_simd_backend_name(),
+                   model.cfg.vocab_size, model.cfg.d_model, model.cfg.num_heads, model.cfg.head_dim(),
+                   model.cfg.num_layers, model.cfg.d_ff, model.cfg.conv_kernel, model.cfg.tie_weights,
+                   static_cast<double>(model.param_count()) / 1e6, pool.num_threads());
+            run_gdn_chat_loop<GDNQuantModel, GDNQuantModel::InferScratch>(model, tok, pool, chat_opts);
+            return 0;
+        } else if (memcmp(magic, "GDN1", 4) == 0) {
+            GDNModel model;
+            GDNModel::load(guard.get(), model, tok);
+            guard.close();
+            printf("[chat] format: LAERC v3 Gated DeltaNet (GDN1), vocab=%d d=%d heads=%d (dh=%d) layers=%d ff=%d conv_k=%d tie=%d params=%.2fM threads=%d\n",
+                   model.cfg.vocab_size, model.cfg.d_model, model.cfg.num_heads, model.cfg.head_dim(),
+                   model.cfg.num_layers, model.cfg.d_ff, model.cfg.conv_kernel, model.cfg.tie_weights,
+                   static_cast<double>(model.param_count()) / 1e6, pool.num_threads());
+            run_gdn_chat_loop<GDNModel, GDNModel::InferScratch>(model, tok, pool, chat_opts);
+            return 0;
+        } else if (memcmp(magic, "LAQ1", 4) == 0) {
             LAERCv2QuantModel model;
             LAERCv2QuantModel::load(guard.get(), model, tok);
             guard.close();
@@ -942,6 +1472,28 @@ static int run_main(int argc, char** argv) {
             TokenCorpusHeader hdr = inspect_token_corpus(path);
             printf("format: Tokenized Corpus (TOK1), size: %.2f MB\n", mb);
             printf("vocab=%d tokens=%lld\n", hdr.vocab_size, static_cast<long long>(hdr.num_tokens));
+        } else if (memcmp(magic, "GDQ1", 4) == 0) {
+            GDNQuantModel model;
+            BPETokenizer tok;
+            GDNQuantModel::load(guard.get(), model, tok);
+            double state_mb = static_cast<double>(model.state_bytes()) / (1024.0 * 1024.0);
+            printf("format: LAERC v3 Gated DeltaNet Quantized (GDQ1 %s), size: %.2f MB, params: %.2fM\n",
+                   model.quant_name(), mb, static_cast<double>(model.param_count()) / 1e6);
+            printf("vocab=%d d_model=%d heads=%d (dh=%d) layers=%d d_ff=%d conv_k=%d tie=%d state=%.2fMB simd=%s\n",
+                   model.cfg.vocab_size, model.cfg.d_model, model.cfg.num_heads, model.cfg.head_dim(),
+                   model.cfg.num_layers, model.cfg.d_ff, model.cfg.conv_kernel, model.cfg.tie_weights,
+                   state_mb, quant_simd_backend_name());
+        } else if (memcmp(magic, "GDN1", 4) == 0) {
+            GDNModel model;
+            BPETokenizer tok;
+            GDNModel::load(guard.get(), model, tok);
+            double state_mb = static_cast<double>(model.state_bytes()) / (1024.0 * 1024.0);
+            printf("format: LAERC v3 Gated DeltaNet (GDN1), size: %.2f MB, params: %.2fM\n",
+                   mb, static_cast<double>(model.param_count()) / 1e6);
+            printf("vocab=%d d_model=%d heads=%d (dh=%d) layers=%d d_ff=%d conv_k=%d tie=%d state=%.2fMB\n",
+                   model.cfg.vocab_size, model.cfg.d_model, model.cfg.num_heads, model.cfg.head_dim(),
+                   model.cfg.num_layers, model.cfg.d_ff, model.cfg.conv_kernel, model.cfg.tie_weights,
+                   state_mb);
         } else if (memcmp(magic, "LAQ1", 4) == 0) {
             LAERCv2QuantModel model;
             BPETokenizer tok;

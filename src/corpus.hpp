@@ -307,4 +307,185 @@ inline void load_corpus_with_tokenizer(
            ids.size(), sec, pool.num_threads());
 }
 
+// Streams a text file and encodes it into a TOK1 binary corpus using an existing BPE tokenizer.
+inline void tokenize_file_with_existing_tokenizer(
+    const std::string& in_path,
+    const std::string& out_path,
+    const BPETokenizer& tok,
+    ThreadPool& pool)
+{
+    auto t0 = std::chrono::steady_clock::now();
+
+    FileGuard in_guard(fopen(in_path.c_str(), "rb"));
+    if (!in_guard) throw std::runtime_error("cannot open " + in_path);
+    int64_t total_bytes = file_size_bytes(in_guard.get());
+    printf("[tokenize] input: %s (%.2f MB) using existing BPE (vocab=%d)\n",
+           in_path.c_str(), static_cast<double>(total_bytes) / (1024.0 * 1024.0), tok.vocab_size());
+
+    std::string tmp_path = out_path + ".tmp";
+    int64_t total_tokens = 0;
+    {
+        FileGuard out_guard(fopen(tmp_path.c_str(), "wb"));
+        if (!out_guard) throw std::runtime_error("cannot open " + tmp_path + " for writing");
+
+        const char magic[4] = {'T', 'O', 'K', '1'};
+        write_exact(out_guard.get(), magic, 4);
+        write_i32(out_guard.get(), tok.vocab_size());
+        write_i64(out_guard.get(), 0);
+        tok.save(out_guard.get());
+
+        constexpr size_t CHUNK_BYTES = 2 * 1024 * 1024;
+        int batch_chunks = std::max(1, pool.num_threads());
+        std::string carry;
+        int64_t bytes_done = 0;
+        int64_t next_report = 50LL * 1024 * 1024;
+
+        while (true) {
+            auto chunks = read_chunk_batch(in_guard.get(), carry, batch_chunks, CHUNK_BYTES);
+            if (chunks.empty()) break;
+
+            int n_chunks = static_cast<int>(chunks.size());
+            std::vector<std::vector<int32_t>> encoded(static_cast<size_t>(n_chunks));
+            pool.parallel_for(0, n_chunks, [&](int64_t idx) {
+                encoded[static_cast<size_t>(idx)] = tok.encode(chunks[static_cast<size_t>(idx)]);
+            }, 1);
+
+            for (int idx = 0; idx < n_chunks; ++idx) {
+                const auto& part = encoded[static_cast<size_t>(idx)];
+                if (!part.empty()) {
+                    write_exact(out_guard.get(), part.data(), part.size() * sizeof(int32_t));
+                    total_tokens += static_cast<int64_t>(part.size());
+                }
+                bytes_done += static_cast<int64_t>(chunks[static_cast<size_t>(idx)].size());
+            }
+
+            if (bytes_done >= next_report) {
+                double pct = (total_bytes > 0) ? (100.0 * static_cast<double>(bytes_done) / total_bytes) : 100.0;
+                printf("[tokenize] %.1f%% (%.1f / %.1f MB, %lld tokens)\n",
+                       pct, static_cast<double>(bytes_done) / (1024.0 * 1024.0),
+                       static_cast<double>(total_bytes) / (1024.0 * 1024.0),
+                       static_cast<long long>(total_tokens));
+                fflush(stdout);
+                next_report += 50LL * 1024 * 1024;
+            }
+        }
+
+        if (fseeko(out_guard.get(), 8, SEEK_SET) != 0)
+            throw std::runtime_error("fseeko failed patching TOK1 header");
+        write_i64(out_guard.get(), total_tokens);
+        if (fflush(out_guard.get()) != 0) throw std::runtime_error("fflush failed on " + tmp_path);
+    }
+
+    if (std::rename(tmp_path.c_str(), out_path.c_str()) != 0) {
+        std::remove(tmp_path.c_str());
+        throw std::runtime_error("cannot rename " + tmp_path + " to " + out_path);
+    }
+
+    double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    double bpt = (total_tokens > 0) ? (static_cast<double>(total_bytes) / total_tokens) : 0.0;
+    double mbps = (sec > 0.0) ? (static_cast<double>(total_bytes) / (1024.0 * 1024.0) / sec) : 0.0;
+    printf("[tokenize] saved %s: %lld tokens (%.2f bytes/tok, %.2fs, %.1f MB/s)\n",
+           out_path.c_str(), static_cast<long long>(total_tokens), bpt, sec, mbps);
+}
+
+// Builds per-token reset flags (zeroing recurrent state right after reset_str, e.g. "<|end|>")
+// and optional SFT loss masks (1 only while predicting Assistant replies up to reset_str/User:).
+// Handles arbitrary BPE splits by scanning decoded token byte strings with a small rolling window.
+inline void build_corpus_masks(
+    const std::vector<int32_t>& ids,
+    const BPETokenizer& tok,
+    const std::string& reset_str,
+    bool enable_sft_mask,
+    const std::string& user_prefix,
+    const std::string& asst_prefix,
+    std::vector<uint8_t>& out_reset_flags,
+    std::vector<uint8_t>& out_loss_mask)
+{
+    size_t n = ids.size();
+    out_reset_flags.clear();
+    out_loss_mask.clear();
+    if (n == 0) return;
+    if (reset_str.empty() && !enable_sft_mask) return;
+
+    auto t0 = std::chrono::steady_clock::now();
+    if (!reset_str.empty()) out_reset_flags.assign(n, 0);
+    if (enable_sft_mask)    out_loss_mask.assign(n, 0);
+
+    size_t max_pat = std::max(reset_str.size(),
+                              enable_sft_mask ? std::max(user_prefix.size(), asst_prefix.size()) : size_t(0));
+    size_t keep_tail = max_pat + 32;
+    std::string ring;
+    ring.reserve(keep_tail * 4);
+
+    bool in_asst = false;
+    int64_t reset_count = 0;
+    int64_t active_loss_count = 0;
+    int V = tok.vocab_size();
+
+    auto find_latest_end = [](const std::string& buf, size_t prev_len, const std::string& pat) -> size_t {
+        if (pat.empty() || buf.size() < pat.size()) return std::string::npos;
+        size_t start = (prev_len >= pat.size()) ? (prev_len - pat.size() + 1) : 0;
+        size_t best_end = std::string::npos;
+        size_t pos = buf.find(pat, start);
+        while (pos != std::string::npos) {
+            size_t end_pos = pos + pat.size();
+            if (end_pos > prev_len) best_end = end_pos;
+            pos = buf.find(pat, pos + 1);
+        }
+        return best_end;
+    };
+
+    for (size_t i = 0; i < n; ++i) {
+        int32_t id = ids[i];
+        const std::string& piece = (id >= 0 && id < V) ? tok.byte_strings[static_cast<size_t>(id)] : std::string();
+        size_t prev_len = ring.size();
+        ring.append(piece);
+
+        size_t end_rst  = !reset_str.empty() ? find_latest_end(ring, prev_len, reset_str) : std::string::npos;
+        size_t end_usr  = (enable_sft_mask && !user_prefix.empty()) ? find_latest_end(ring, prev_len, user_prefix) : std::string::npos;
+        size_t end_asst = (enable_sft_mask && !asst_prefix.empty()) ? find_latest_end(ring, prev_len, asst_prefix) : std::string::npos;
+
+        if (end_rst != std::string::npos) {
+            if (i + 1 < n) {
+                out_reset_flags[i + 1] = 1;
+                reset_count++;
+            }
+        }
+
+        if (enable_sft_mask) {
+            size_t best_pos = 0;
+            int best_kind = 0; // 1 = turn off, 2 = turn on
+            if (end_rst != std::string::npos && end_rst >= best_pos) { best_pos = end_rst; best_kind = 1; }
+            if (end_usr != std::string::npos && end_usr >= best_pos) { best_pos = end_usr; best_kind = 1; }
+            if (end_asst != std::string::npos && end_asst >= best_pos) { best_pos = end_asst; best_kind = 2; }
+            if (best_kind == 1) in_asst = false;
+            else if (best_kind == 2) in_asst = true;
+
+            if (in_asst) {
+                out_loss_mask[i] = 1;
+                active_loss_count++;
+            }
+        }
+
+        if (ring.size() > keep_tail * 2) {
+            ring.erase(0, ring.size() - keep_tail);
+        }
+    }
+
+    double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (!reset_str.empty()) {
+        printf("[corpus] reset boundaries ('%s'): %lld resets (%.2fs)\n",
+               reset_str.c_str(), static_cast<long long>(reset_count), sec);
+    }
+    if (enable_sft_mask) {
+        double pct = 100.0 * static_cast<double>(active_loss_count) / static_cast<double>(n);
+        printf("[corpus] SFT loss mask ('%s' -> '%s'/'%s'): %lld / %zu active tokens (%.1f%%)\n",
+               asst_prefix.c_str(), user_prefix.c_str(), reset_str.c_str(),
+               static_cast<long long>(active_loss_count), n, pct);
+        if (active_loss_count == 0) {
+            throw std::runtime_error("SFT loss mask matched 0 tokens! Check --asst-prefix / --user-prefix");
+        }
+    }
+}
+
 } // namespace ngrc

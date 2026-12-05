@@ -9,6 +9,7 @@ namespace ngrc {
 
 struct LAERCModel;
 struct LAERCv2Model;
+struct GDNModel;
 
 namespace cuda {
 
@@ -65,6 +66,33 @@ public:
     float eval_streaming_loss(int val_start, int val_end, int num_streams, int prime_steps, int eval_steps);
     float fetch_and_reset_loss(int steps_accumulated);
     void download_weights(LAERCv2Model& model) const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+class GdnGpuTrainer {
+public:
+    GdnGpuTrainer(
+        const GDNModel& model,
+        const std::vector<int32_t>& ids,
+        const std::vector<uint8_t>* reset_flags,
+        const std::vector<uint8_t>* loss_mask,
+        int train_start, int train_end,
+        int batch_size, int seq_len, uint64_t seed,
+        int requested_gpus = 0,
+        int grad_accum = 1);
+    ~GdnGpuTrainer();
+
+    GdnGpuTrainer(const GdnGpuTrainer&) = delete;
+    GdnGpuTrainer& operator=(const GdnGpuTrainer&) = delete;
+
+    int num_gpus() const;
+    void train_step(float lr);
+    float eval_bptt_loss(int val_start, int val_end, int num_streams, int seq_len);
+    float fetch_and_reset_loss(int steps_accumulated);
+    void download_weights(GDNModel& model) const;
 
 private:
     struct Impl;
@@ -147,6 +175,36 @@ inline float LaercV2GpuTrainer::fetch_and_reset_loss(int) {
 }
 
 inline void LaercV2GpuTrainer::download_weights(LAERCv2Model&) const {
+    throw std::runtime_error("CUDA support is not compiled in");
+}
+
+struct GdnGpuTrainer::Impl {};
+
+inline GdnGpuTrainer::GdnGpuTrainer(
+    const GDNModel&, const std::vector<int32_t>&,
+    const std::vector<uint8_t>*, const std::vector<uint8_t>*,
+    int, int, int, int, uint64_t, int, int)
+{
+    throw std::runtime_error("CUDA support is not compiled in");
+}
+
+inline GdnGpuTrainer::~GdnGpuTrainer() = default;
+
+inline int GdnGpuTrainer::num_gpus() const { return 0; }
+
+inline void GdnGpuTrainer::train_step(float) {
+    throw std::runtime_error("CUDA support is not compiled in");
+}
+
+inline float GdnGpuTrainer::eval_bptt_loss(int, int, int, int) {
+    throw std::runtime_error("CUDA support is not compiled in");
+}
+
+inline float GdnGpuTrainer::fetch_and_reset_loss(int) {
+    throw std::runtime_error("CUDA support is not compiled in");
+}
+
+inline void GdnGpuTrainer::download_weights(GDNModel&) const {
     throw std::runtime_error("CUDA support is not compiled in");
 }
 
