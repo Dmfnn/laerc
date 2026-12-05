@@ -84,11 +84,13 @@ struct DeviceBuffer {
 
     void upload(const T* host_src, size_t n) {
         if (n == 0) return;
+        if (count < n) allocate(n);
         CUDA_CHECK(cudaMemcpy(ptr, host_src, n * sizeof(T), cudaMemcpyHostToDevice));
     }
 
     void upload_async(const T* host_src, size_t n, cudaStream_t stream) {
         if (n == 0) return;
+        if (count < n) allocate(n);
         CUDA_CHECK(cudaMemcpyAsync(ptr, host_src, n * sizeof(T), cudaMemcpyHostToDevice, stream));
     }
 
