@@ -30,7 +30,7 @@ ifeq ($(USE_CUDA),1)
   endif
 endif
 
-NVCCFLAGS ?= -O3 -std=c++17 -DNGRC_USE_CUDA -Isrc $(CUDA_ARCH)
+NVCCFLAGS ?= -O3 -std=c++17 -DNGRC_USE_CUDA -Isrc -Xcompiler -pthread $(CUDA_ARCH)
 
 SRC = src/main.cpp
 HDR = $(wildcard src/*.hpp)

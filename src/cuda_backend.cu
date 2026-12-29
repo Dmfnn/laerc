@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <future>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -3804,6 +3805,20 @@ struct GdnGpuTrainer::Impl {
         rep.d_active_count.upload_async(rep.h_active.ptr + micro, 1, rep.stream);
     }
 
+    // Every replica is enqueued from its own host thread. One replica's micro-steps issue more
+    // launches than the driver queue holds, so a single thread would block on GPU 0 and start
+    // the next GPU only when the previous one is nearly done.
+    void enqueue_all_replicas() {
+        std::vector<std::future<void>> peers;
+        peers.reserve(static_cast<size_t>(ngpus - 1));
+        for (int g = 1; g < ngpus; ++g) {
+            GpuGdnReplica& peer = *reps[static_cast<size_t>(g)];
+            peers.push_back(std::async(std::launch::async, [this, &peer] { enqueue_replica_microsteps(peer); }));
+        }
+        enqueue_replica_microsteps(*reps[0]);
+        for (auto& peer : peers) peer.get();  // rethrows a failure of the peer's thread
+    }
+
     void enqueue_replica_microsteps(GpuGdnReplica& rep) {
         CUDA_CHECK(cudaSetDevice(rep.device_id));
 
@@ -4433,9 +4448,7 @@ void GdnGpuTrainer::train_step(float lr) {
     auto& st = *impl_;
     int L = st.cfg.num_layers;
 
-    for (int g = 0; g < st.ngpus; ++g) {
-        st.enqueue_replica_microsteps(*st.reps[static_cast<size_t>(g)]);
-    }
+    st.enqueue_all_replicas();
 
     auto& rep0 = *st.reps[0];
 
