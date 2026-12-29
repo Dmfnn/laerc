@@ -49,12 +49,14 @@ class MessageDialogs(Producer):
 class SaigaDialogs(MessageDialogs):
     """IlyaGusev/saiga_scored restricted to well rated Russian dialogues."""
 
+    _RUSSIAN = frozenset({'Russian', 'ru'})
+
     def __init__(self, dataset, min_score=8, normalizer=None):
         super().__init__(dataset, normalizer)
         self._min_score = min_score
 
     def accepts(self, row):
-        return (row.get('language') == 'ru' and not row.get('is_bad_by_regex')
+        return (row.get('language') in self._RUSSIAN and not row.get('is_bad_by_regex')
                 and (row.get('opus_score') or 0) >= self._min_score)
 
 

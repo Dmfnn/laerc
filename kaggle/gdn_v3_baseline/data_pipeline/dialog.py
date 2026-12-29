@@ -6,12 +6,16 @@ from .text import clean
 
 SYSTEM, USER, ASSISTANT = 'system', 'user', 'assistant'
 
+_FOREIGN_NAMES = (r"\b(ChatGPT|GPT-?\d|OpenAI|Claude|Anthropic|SmolLM|Llama|Gemini|Saiga|Сайга|YandexGPT|"
+                  r"GigaChat|ГигаЧат|Mistral|Qwen|Hugging ?Face)")
+
 # Replies in which another assistant introduces itself would contradict the model's own identity.
 _FOREIGN_IDENTITY = re.compile(
-    r"(\bI\s+am|\bI'm|\bmy name is|\bЯ\s*[—–-]?|меня зовут)[^.!?\n]{0,60}"
-    r"\b(ChatGPT|GPT-?\d|OpenAI|Claude|Anthropic|SmolLM|Llama|Gemini|Saiga|Сайга|YandexGPT|"
-    r"GigaChat|ГигаЧат|Mistral|Qwen|Hugging ?Face)",
+    r"(\bI\s+am|\bI'm|\bmy name is|\bЯ\s*[—–-]?|меня зовут)[^.!?\n]{0,60}" + _FOREIGN_NAMES,
     re.IGNORECASE)
+
+# A system prompt that assigns such a name is dropped; the exchange itself stays usable.
+_FOREIGN_PERSONA = re.compile(r"(\bYou\s+are|\bТы)\b[^.!?\n]{0,60}" + _FOREIGN_NAMES, re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -51,7 +55,8 @@ def render(turns):
 class DialogNormalizer:
     """Turns raw role/content messages into a clean dialogue, or rejects them."""
 
-    _ROLES = {'system': SYSTEM, 'user': USER, 'prompter': USER, 'assistant': ASSISTANT}
+    _ROLES = {'system': SYSTEM, 'user': USER, 'prompter': USER,
+              'assistant': ASSISTANT, 'bot': ASSISTANT}
 
     def __init__(self, max_chars=6000, max_turns=12):
         self._max_chars = max_chars
@@ -66,6 +71,8 @@ class DialogNormalizer:
                 return None
             if role == ASSISTANT and _FOREIGN_IDENTITY.search(content):
                 return None
+            if role == SYSTEM and _FOREIGN_PERSONA.search(content):
+                continue
             turns.append(Turn(role, content))
 
         body = turns[1:] if turns and turns[0].role == SYSTEM else turns

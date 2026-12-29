@@ -3,6 +3,14 @@ from .recipes import RECIPES
 from .writer import CorpusWriter
 
 
+def verify(recipe):
+    """Reads one record from every source, so a changed schema fails before the long downloads."""
+    for source in RECIPES[recipe]:
+        print(f'[data] checking {source.name}', flush=True)
+        if next(iter(source.producer().records()), None) is None:
+            raise RuntimeError(f'{source.name}: no records passed the filters; check the dataset schema')
+
+
 def prepare(recipe, directory):
     """Returns (path, weight) for every source of the recipe, downloading what is missing."""
     directory.mkdir(parents=True, exist_ok=True)

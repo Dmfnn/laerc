@@ -12,7 +12,7 @@ import argparse
 import shutil
 import subprocess
 
-from data_pipeline.prepare import prepare
+from data_pipeline.prepare import prepare, verify
 
 SOURCE_DIR = Path(__file__).resolve().parent
 WORK_DIR = Path('/kaggle/working/ngrc')
@@ -123,6 +123,9 @@ def main():
 
     if stage == 'corpus':
         prepare_workspace(use_cuda=False)
+        for phase in PHASES.values():
+            if find_artifact(f'{phase.name}.tok') is None:
+                verify(phase.recipe)
         for phase in PHASES.values():
             prepare_corpus(phase)
         return

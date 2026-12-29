@@ -46,10 +46,12 @@ class PipelineTests(unittest.TestCase):
         self.assertIsNone(normalizer.normalize(exchange('кто ты?', 'Я — Сайга, ассистент.')))
 
     def test_saiga_filter(self):
-        good = {'messages': exchange('привет', 'здравствуйте'), 'language': 'ru',
-                'is_bad_by_regex': False, 'opus_score': 9}
-        rows = [good, {**good, 'language': 'en'}, {**good, 'opus_score': 3}, {**good, 'is_bad_by_regex': True}]
-        self.assertEqual(len(list(SaigaDialogs(Rows(rows)).records())), 1)
+        messages = [{'role': 'system', 'content': 'Ты — Сайга, русскоязычный ассистент.'},
+                    {'role': 'user', 'content': 'привет'}, {'role': 'bot', 'content': 'здравствуйте'}]
+        good = {'messages': messages, 'language': 'Russian', 'is_bad_by_regex': False, 'opus_score': 9}
+        rows = [good, {**good, 'language': 'English'}, {**good, 'opus_score': 3}, {**good, 'is_bad_by_regex': True}]
+        self.assertEqual(list(SaigaDialogs(Rows(rows)).records()),
+                         ['<|user|>привет<|end|><|assistant|>здравствуйте<|end|><|eod|>'])
 
     def test_oasst_follows_best_ranked_branch(self):
         def node(identifier, parent, role, text, rank=None):
