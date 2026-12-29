@@ -1,6 +1,8 @@
 #pragma once
 #include "common.hpp"
 #include "features.hpp"
+#include "batch_assembler.hpp"
+#include "stream_positions.hpp"
 #include "thread_pool.hpp"
 #include "tokenizer.hpp"
 #include <algorithm>
@@ -333,7 +335,7 @@ struct GDNModel {
         std::vector<CpuGrads> thread_grads;
 
         void init(const GDNConfig& cfg, int num_threads, int batch, int T,
-                  int train_start, int train_end, uint64_t seed)
+                  int train_start, int train_end, uint64_t seed, int64_t consumed = 0)
         {
             batch_size  = std::max(1, batch);
             seq_len     = std::max(1, T);
@@ -352,14 +354,8 @@ struct GDNModel {
             seq_rst.resize(static_cast<size_t>(batch_size));
             seq_msk.resize(static_cast<size_t>(batch_size));
 
-            int span = std::max(1, end_limit - start_limit);
-            RNG rng(seed + 1337);
+            cursors = stream_positions(start_limit, end_limit, batch_size, seed, consumed);
             for (int b = 0; b < batch_size; ++b) {
-                int base = start_limit + static_cast<int>((static_cast<int64_t>(b) * span) / batch_size);
-                int jitter = (span > batch_size * 4) ? rng.below(span / batch_size) : 0;
-                int pos = base + jitter;
-                if (pos >= end_limit) pos = start_limit;
-                cursors[static_cast<size_t>(b)] = pos;
                 states[static_cast<size_t>(b)].init(cfg);
                 caches[static_cast<size_t>(b)].resize(static_cast<size_t>(cfg.num_layers));
                 for (int l = 0; l < cfg.num_layers; ++l) {
@@ -393,6 +389,7 @@ struct GDNModel {
     std::vector<float> mg_final, vg_final;
     std::vector<float> mW_head, vW_head;
     int64_t t_adam = 0;
+    bool optimizer_state_loaded = false;
 
     size_t param_count() const {
         size_t total = embed.size() + g_final.size() + W_head.size();
@@ -1417,24 +1414,12 @@ struct GDNModel {
 
         for (int acc = 0; acc < grad_accum; ++acc) {
             int64_t micro_active = 0;
+            const BatchAssembler assembler(ids, reset_flags, loss_mask);
             for (int b = 0; b < B; ++b) {
-                int pos = ws.cursors[static_cast<size_t>(b)];
-                for (int t = 0; t < T; ++t) {
-                    uint8_t wrapped = 0;
-                    if (pos >= ws.end_limit) {
-                        pos = ws.start_limit;
-                        wrapped = 1;
-                    }
-                    ws.seq_in[static_cast<size_t>(b)][static_cast<size_t>(t)] = ids[static_cast<size_t>(pos)];
-                    ws.seq_tgt[static_cast<size_t>(b)][static_cast<size_t>(t)] = ids[static_cast<size_t>(pos + 1)];
-                    uint8_t rf = (reset_flags && (*reset_flags)[static_cast<size_t>(pos)]) ? 1 : 0;
-                    ws.seq_rst[static_cast<size_t>(b)][static_cast<size_t>(t)] = static_cast<uint8_t>(wrapped | rf);
-                    uint8_t mf = (!loss_mask || (*loss_mask)[static_cast<size_t>(pos)]) ? 1 : 0;
-                    ws.seq_msk[static_cast<size_t>(b)][static_cast<size_t>(t)] = mf;
-                    if (mf) micro_active++;
-                    pos++;
-                }
-                ws.cursors[static_cast<size_t>(b)] = pos;
+                const size_t bi = static_cast<size_t>(b);
+                micro_active += assembler.fill(ws.start_limit, ws.end_limit, ws.cursors[bi], T,
+                                               ws.seq_in[bi].data(), ws.seq_tgt[bi].data(),
+                                               ws.seq_rst[bi].data(), ws.seq_msk[bi].data());
             }
 
             float grad_scale = (micro_active > 0)
@@ -1638,11 +1623,77 @@ struct GDNModel {
         tok.save(f);
     }
 
+    // GDN1 is the compact inference format. GDN2 additionally stores AdamW
+    // moments and the optimizer step for reproducible CPU resume.
+    void save_checkpoint(FILE* f, const BPETokenizer& tok) const {
+        if (m_embed.size() != embed.size() || v_embed.size() != embed.size() ||
+            mg_final.size() != g_final.size() || vg_final.size() != g_final.size() ||
+            (!cfg.tie_weights && (mW_head.size() != W_head.size() || vW_head.size() != W_head.size()))) {
+            throw std::runtime_error("optimizer state is not initialized for GDN2 checkpoint");
+        }
+        for (const auto& blk : layers) {
+            if (blk.mg_norm1.size() != blk.g_norm1.size() || blk.vg_norm1.size() != blk.g_norm1.size() ||
+                blk.mW_qkv.size() != blk.W_qkv.size() || blk.vW_qkv.size() != blk.W_qkv.size() ||
+                blk.mconv_w.size() != blk.conv_w.size() || blk.vconv_w.size() != blk.conv_w.size() ||
+                blk.mconv_b.size() != blk.conv_b.size() || blk.vconv_b.size() != blk.conv_b.size() ||
+                blk.mW_ab.size() != blk.W_ab.size() || blk.vW_ab.size() != blk.W_ab.size() ||
+                blk.mb_ab.size() != blk.b_ab.size() || blk.vb_ab.size() != blk.b_ab.size() ||
+                blk.mg_onorm.size() != blk.g_onorm.size() || blk.vg_onorm.size() != blk.g_onorm.size() ||
+                blk.mW_g.size() != blk.W_g.size() || blk.vW_g.size() != blk.W_g.size() ||
+                blk.mW_o.size() != blk.W_o.size() || blk.vW_o.size() != blk.W_o.size() ||
+                blk.mg_norm2.size() != blk.g_norm2.size() || blk.vg_norm2.size() != blk.g_norm2.size() ||
+                blk.mW_gate.size() != blk.W_gate.size() || blk.vW_gate.size() != blk.W_gate.size() ||
+                blk.mW_up.size() != blk.W_up.size() || blk.vW_up.size() != blk.W_up.size() ||
+                blk.mW_down.size() != blk.W_down.size() || blk.vW_down.size() != blk.W_down.size()) {
+                throw std::runtime_error("layer optimizer state is not initialized for GDN2 checkpoint");
+            }
+        }
+        const char magic[4] = {'G', 'D', 'N', '2'};
+        write_exact(f, magic, 4);
+        write_i32(f, cfg.vocab_size); write_i32(f, cfg.d_model);
+        write_i32(f, cfg.num_heads); write_i32(f, cfg.num_layers);
+        write_i32(f, cfg.d_ff); write_i32(f, cfg.conv_kernel);
+        write_i32(f, cfg.tie_weights); write_f32(f, cfg.norm_eps);
+        write_f32_vec(f, embed);
+        for (const auto& blk : layers) {
+            write_f32_vec(f, blk.g_norm1); write_f32_vec(f, blk.W_qkv);
+            write_f32_vec(f, blk.conv_w); write_f32_vec(f, blk.conv_b);
+            write_f32_vec(f, blk.W_ab); write_f32_vec(f, blk.b_ab);
+            write_f32_vec(f, blk.g_onorm); write_f32_vec(f, blk.W_g);
+            write_f32_vec(f, blk.W_o); write_f32_vec(f, blk.g_norm2);
+            write_f32_vec(f, blk.W_gate); write_f32_vec(f, blk.W_up);
+            write_f32_vec(f, blk.W_down);
+        }
+        write_f32_vec(f, g_final);
+        if (!cfg.tie_weights) write_f32_vec(f, W_head);
+        write_i64(f, t_adam);
+        write_f32_vec(f, m_embed); write_f32_vec(f, v_embed);
+        write_f32_vec(f, mg_final); write_f32_vec(f, vg_final);
+        write_f32_vec(f, mW_head); write_f32_vec(f, vW_head);
+        for (const auto& blk : layers) {
+            write_f32_vec(f, blk.mg_norm1); write_f32_vec(f, blk.vg_norm1);
+            write_f32_vec(f, blk.mW_qkv); write_f32_vec(f, blk.vW_qkv);
+            write_f32_vec(f, blk.mconv_w); write_f32_vec(f, blk.vconv_w);
+            write_f32_vec(f, blk.mconv_b); write_f32_vec(f, blk.vconv_b);
+            write_f32_vec(f, blk.mW_ab); write_f32_vec(f, blk.vW_ab);
+            write_f32_vec(f, blk.mb_ab); write_f32_vec(f, blk.vb_ab);
+            write_f32_vec(f, blk.mg_onorm); write_f32_vec(f, blk.vg_onorm);
+            write_f32_vec(f, blk.mW_g); write_f32_vec(f, blk.vW_g);
+            write_f32_vec(f, blk.mW_o); write_f32_vec(f, blk.vW_o);
+            write_f32_vec(f, blk.mg_norm2); write_f32_vec(f, blk.vg_norm2);
+            write_f32_vec(f, blk.mW_gate); write_f32_vec(f, blk.vW_gate);
+            write_f32_vec(f, blk.mW_up); write_f32_vec(f, blk.vW_up);
+            write_f32_vec(f, blk.mW_down); write_f32_vec(f, blk.vW_down);
+        }
+        tok.save(f);
+    }
+
     static void load(FILE* f, GDNModel& m, BPETokenizer& tok) {
         char magic[4] = {};
         read_exact(f, magic, 4);
-        if (memcmp(magic, "GDN1", 4) != 0) {
-            throw std::runtime_error("invalid GDN model format (expected GDN1)");
+        bool has_optimizer = (memcmp(magic, "GDN2", 4) == 0);
+        if (memcmp(magic, "GDN1", 4) != 0 && !has_optimizer) {
+            throw std::runtime_error("invalid GDN model format (expected GDN1 or GDN2)");
         }
         m.cfg.vocab_size  = read_i32(f);
         m.cfg.d_model     = read_i32(f);
@@ -1685,8 +1736,37 @@ struct GDNModel {
         } else {
             m.W_head.clear();
         }
+        if (has_optimizer) {
+            m.t_adam = read_i64(f);
+            read_f32_vec(f, m.m_embed, V * D); read_f32_vec(f, m.v_embed, V * D);
+            read_f32_vec(f, m.mg_final, D); read_f32_vec(f, m.vg_final, D);
+            if (!m.cfg.tie_weights) {
+                read_f32_vec(f, m.mW_head, V * D); read_f32_vec(f, m.vW_head, V * D);
+            } else {
+                m.mW_head.clear(); m.vW_head.clear();
+            }
+            for (size_t l = 0; l < L; ++l) {
+                auto& blk = m.layers[l];
+                read_f32_vec(f, blk.mg_norm1, D); read_f32_vec(f, blk.vg_norm1, D);
+                read_f32_vec(f, blk.mW_qkv, 3 * D * D); read_f32_vec(f, blk.vW_qkv, 3 * D * D);
+                read_f32_vec(f, blk.mconv_w, 3 * D * K); read_f32_vec(f, blk.vconv_w, 3 * D * K);
+                read_f32_vec(f, blk.mconv_b, 3 * D); read_f32_vec(f, blk.vconv_b, 3 * D);
+                read_f32_vec(f, blk.mW_ab, 2 * H * D); read_f32_vec(f, blk.vW_ab, 2 * H * D);
+                read_f32_vec(f, blk.mb_ab, 2 * H); read_f32_vec(f, blk.vb_ab, 2 * H);
+                read_f32_vec(f, blk.mg_onorm, D); read_f32_vec(f, blk.vg_onorm, D);
+                read_f32_vec(f, blk.mW_g, D * D); read_f32_vec(f, blk.vW_g, D * D);
+                read_f32_vec(f, blk.mW_o, D * D); read_f32_vec(f, blk.vW_o, D * D);
+                read_f32_vec(f, blk.mg_norm2, D); read_f32_vec(f, blk.vg_norm2, D);
+                read_f32_vec(f, blk.mW_gate, F * D); read_f32_vec(f, blk.vW_gate, F * D);
+                read_f32_vec(f, blk.mW_up, F * D); read_f32_vec(f, blk.vW_up, F * D);
+                read_f32_vec(f, blk.mW_down, D * F); read_f32_vec(f, blk.vW_down, D * F);
+            }
+            m.optimizer_state_loaded = true;
+        } else {
+            m.reset_optimizer();
+            m.optimizer_state_loaded = false;
+        }
         tok.load(f);
-        m.t_adam = 0;
     }
 };
 

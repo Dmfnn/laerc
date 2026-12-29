@@ -50,9 +50,19 @@ $(BIN): $(SRC) $(HDR)
 	$(CXX) $(CXXFLAGS) $(ARCH) $(SRC) -o $@ $(LDFLAGS)
 endif
 
-.PHONY: cuda clean
+UNIT_BIN = tests/unit_tests
+
+$(UNIT_BIN): tests/unit_tests.cpp $(HDR)
+	$(CXX) $(CXXFLAGS) $(ARCH) tests/unit_tests.cpp -o $@ $(LDFLAGS)
+
+test: $(BIN) $(UNIT_BIN)
+	./$(UNIT_BIN)
+	sh tests/smoke.sh
+	python3 tests/data_pipeline_tests.py
+
+.PHONY: cuda clean test
 cuda:
 	$(MAKE) USE_CUDA=1
 
 clean:
-	rm -f $(BIN) main.o cuda_backend.o
+	rm -f $(BIN) $(UNIT_BIN) main.o cuda_backend.o

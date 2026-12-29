@@ -1,5 +1,6 @@
 #pragma once
 #include "common.hpp"
+#include "special_tokens.hpp"
 #include <algorithm>
 #include <queue>
 #include <unordered_map>
@@ -18,13 +19,57 @@ struct BPETokenizer {
                static_cast<uint32_t>(right);
     }
 
-    int vocab_size() const { return 256 + static_cast<int>(merges.size()); }
+    bool has_specials = false;
+
+    int ordinary_vocab_size() const { return 256 + static_cast<int>(merges.size()); }
+    int vocab_size() const { return ordinary_vocab_size() + (has_specials ? kSpecialTokenCount : 0); }
+
+    int32_t special_id(SpecialToken token) const {
+        if (!has_specials) throw std::runtime_error("tokenizer has no dialogue control tokens");
+        return ordinary_vocab_size() + static_cast<int32_t>(token);
+    }
+
+    bool is_special(int32_t id) const {
+        return has_specials && id >= ordinary_vocab_size() && id < vocab_size();
+    }
+
+    // Encodes text, mapping control markers to their dedicated ids.
+    std::vector<int32_t> encode(const std::string& text) const {
+        if (!has_specials) return encode_ordinary(text);
+        std::vector<int32_t> out;
+        out.reserve(text.size() / 2 + 1);
+        size_t begin = 0;
+        auto append = [&](size_t end) {
+            const std::vector<int32_t> part = encode_ordinary(text.substr(begin, end - begin));
+            out.insert(out.end(), part.begin(), part.end());
+        };
+        for (size_t pos = text.find("<|"); pos != std::string::npos; pos = text.find("<|", pos)) {
+            int matched = -1;
+            for (int index = 0; index < kSpecialTokenCount; ++index) {
+                const std::string& marker = special_token_texts()[static_cast<size_t>(index)];
+                if (text.compare(pos, marker.size(), marker) == 0) { matched = index; break; }
+            }
+            if (matched < 0) { pos += 2; continue; }
+            append(pos);
+            out.push_back(special_id(static_cast<SpecialToken>(matched)));
+            pos += special_token_texts()[static_cast<size_t>(matched)].size();
+            begin = pos;
+        }
+        append(text.size());
+        return out;
+    }
 
     void rebuild_tables() {
         byte_strings.assign(static_cast<size_t>(vocab_size()), std::string());
         for (int byte_val = 0; byte_val < 256; ++byte_val) {
             byte_strings[static_cast<size_t>(byte_val)] =
                 std::string(1, static_cast<char>(static_cast<uint8_t>(byte_val)));
+        }
+        if (has_specials) {
+            for (int index = 0; index < kSpecialTokenCount; ++index) {
+                byte_strings[static_cast<size_t>(ordinary_vocab_size() + index)] =
+                    special_token_texts()[static_cast<size_t>(index)];
+            }
         }
         merge_rank.clear();
         merge_rank.reserve(merges.size() * 2 + 16);
@@ -47,7 +92,8 @@ struct BPETokenizer {
         printf("[bpe] training on %zu bytes, target vocab = %d\n", n_train, target_vocab);
 
         merges.clear();
-        int n_merges = target_vocab - 256;
+        has_specials = true;
+        const int n_merges = std::max(0, target_vocab - 256 - kSpecialTokenCount);
         merges.reserve(static_cast<size_t>(n_merges));
 
         if (n_train < 2) {
@@ -189,7 +235,7 @@ struct BPETokenizer {
     }
 
     // Exact O(N log N) BPE encoding identical to sequential merge application.
-    std::vector<int32_t> encode(const std::string& text) const {
+    std::vector<int32_t> encode_ordinary(const std::string& text) const {
         size_t len = text.size();
         if (len == 0) return {};
         if (len == 1 || merges.empty()) {
@@ -283,16 +329,21 @@ struct BPETokenizer {
         return out;
     }
 
+    // Layouts: legacy = count, pairs; with control tokens = -2, count, pairs, special count.
     void save(FILE* f) const {
+        if (has_specials) write_i32(f, kSpecialFormatMarker);
         write_i32(f, static_cast<int32_t>(merges.size()));
         for (const auto& pair : merges) {
             int32_t ab[2] = {pair.first, pair.second};
             write_exact(f, ab, sizeof(ab));
         }
+        if (has_specials) write_i32(f, kSpecialTokenCount);
     }
 
     void load(FILE* f) {
         int32_t count = read_i32(f);
+        has_specials = (count == kSpecialFormatMarker);
+        if (has_specials) count = read_i32(f);
         if (count < 0 || count > 1000000) {
             throw std::runtime_error("bad merge count");
         }
@@ -302,8 +353,14 @@ struct BPETokenizer {
             read_exact(f, ab, sizeof(ab));
             merges[static_cast<size_t>(idx)] = {ab[0], ab[1]};
         }
+        if (has_specials && read_i32(f) != kSpecialTokenCount) {
+            throw std::runtime_error("unsupported set of control tokens");
+        }
         rebuild_tables();
     }
+
+private:
+    static constexpr int32_t kSpecialFormatMarker = -2;
 };
 
 } // namespace ngrc

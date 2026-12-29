@@ -93,6 +93,7 @@ public:
     float eval_bptt_loss(int val_start, int val_end, int num_streams, int seq_len);
     float fetch_and_reset_loss(int steps_accumulated);
     void download_weights(GDNModel& model) const;
+    void download_optimizer_state(GDNModel& model) const;
 
 private:
     struct Impl;
@@ -205,6 +206,10 @@ inline float GdnGpuTrainer::fetch_and_reset_loss(int) {
 }
 
 inline void GdnGpuTrainer::download_weights(GDNModel&) const {
+    throw std::runtime_error("CUDA support is not compiled in");
+}
+
+inline void GdnGpuTrainer::download_optimizer_state(GDNModel&) const {
     throw std::runtime_error("CUDA support is not compiled in");
 }
 

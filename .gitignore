@@ -1,4 +1,6 @@
 *.bin
 *.tmp
 *.o
+.notebooks
 ngrc
+tests/unit_tests

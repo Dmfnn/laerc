@@ -1,8 +1,9 @@
 #include "cuda_backend.hpp"
+#include "batch_assembler.hpp"
 #include "common.hpp"
 #include "gdn.hpp"
-#include "laerc.hpp"
-#include "laerc_v2.hpp"
+#include "../archive/legacy/src/laerc.hpp"
+#include "../archive/legacy/src/laerc_v2.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
@@ -106,6 +107,25 @@ struct DeviceBuffer {
             ptr = nullptr;
             count = 0;
         }
+    }
+};
+
+// Page-locked host memory: asynchronous copies from it do not stall the GPU stream.
+template <typename T>
+struct PinnedBuffer {
+    T*     ptr = nullptr;
+    size_t count = 0;
+
+    PinnedBuffer() = default;
+    PinnedBuffer(const PinnedBuffer&) = delete;
+    PinnedBuffer& operator=(const PinnedBuffer&) = delete;
+    ~PinnedBuffer() { if (ptr) cudaFreeHost(ptr); }
+
+    void allocate(size_t n) {
+        if (ptr) CUDA_CHECK(cudaFreeHost(ptr));
+        ptr = nullptr;
+        CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&ptr), n * sizeof(T), cudaHostAllocDefault));
+        count = n;
     }
 };
 
@@ -868,46 +888,6 @@ inline int grid_1d(size_t count, int block = 256) {
 
 static constexpr int GDN_CKPT_STEP = 16;
 static constexpr float GDN_L2_EPS  = 1e-6f;
-
-__global__ void gdn_prepare_batch_kernel(
-    const int32_t* __restrict__ ids,
-    const uint8_t* __restrict__ reset_flags,
-    const uint8_t* __restrict__ loss_mask,
-    int start_limit, int end_limit,
-    int B, int T,
-    int* __restrict__ cursors,
-    int32_t* __restrict__ seq_in,
-    int32_t* __restrict__ seq_tgt,
-    uint8_t* __restrict__ seq_rst,
-    uint8_t* __restrict__ seq_msk,
-    float* __restrict__ active_count)
-{
-    int b = blockIdx.x * blockDim.x + threadIdx.x;
-    if (b >= B) return;
-
-    int pos = cursors[b];
-    int base = b * T;
-    int local_active = 0;
-    for (int t = 0; t < T; ++t) {
-        uint8_t wrapped = 0;
-        if (pos >= end_limit) {
-            pos = start_limit;
-            wrapped = 1;
-        }
-        seq_in[base + t]  = ids[pos];
-        seq_tgt[base + t] = ids[pos + 1];
-        uint8_t rf = (reset_flags != nullptr) ? reset_flags[pos] : 0;
-        seq_rst[base + t] = static_cast<uint8_t>(wrapped | (rf ? 1 : 0));
-        uint8_t mf = (loss_mask != nullptr) ? (loss_mask[pos] ? 1 : 0) : 1;
-        seq_msk[base + t] = mf;
-        local_active += static_cast<int>(mf);
-        pos++;
-    }
-    cursors[b] = pos;
-    if (active_count != nullptr && local_active > 0) {
-        atomicAdd(active_count, static_cast<float>(local_active));
-    }
-}
 
 __global__ void gdn_embed_forward_kernel(
     const int32_t* __restrict__ seq_in,
@@ -3608,13 +3588,13 @@ struct GpuGdnReplica {
     cudaStream_t   stream = nullptr;
     cublasHandle_t cublas = nullptr;
 
-    // Corpus & optional masks on device
-    DeviceBuffer<int32_t> d_ids;
-    DeviceBuffer<uint8_t> d_reset_flags;
-    DeviceBuffer<uint8_t> d_loss_mask;
-
-    // Training stream cursors & gathered batch
-    DeviceBuffer<int>     d_cursors;
+    // Training stream cursors & gathered batch (the corpus itself stays in host memory)
+    std::vector<int>       cursors;    // read position of every stream of this replica
+    PinnedBuffer<int32_t>  h_seq_in;   // host staging for all micro steps of one step
+    PinnedBuffer<int32_t>  h_seq_tgt;
+    PinnedBuffer<uint8_t>  h_seq_rst;
+    PinnedBuffer<uint8_t>  h_seq_msk;
+    PinnedBuffer<float>    h_active;   // loss target count of every staged micro step
     DeviceBuffer<int32_t> d_seq_in;
     DeviceBuffer<int32_t> d_seq_tgt;
     DeviceBuffer<uint8_t> d_seq_rst;
@@ -3648,7 +3628,6 @@ struct GpuGdnReplica {
     DeviceBuffer<__half> d_half_b;
 
     // Eval buffers (GPU 0 only)
-    DeviceBuffer<int>   d_ev_cursors;
     DeviceBuffer<float> d_ev_conv_buf;
     DeviceBuffer<float> d_ev_S;
     DeviceBuffer<float> d_eval_loss;
@@ -3669,8 +3648,7 @@ struct GdnGpuTrainer::Impl {
     int start_limit = 0;
     int end_limit   = 0;
     int64_t step    = 0;
-    bool has_reset_flags = false;
-    bool has_loss_mask   = false;
+    std::unique_ptr<BatchAssembler> assembler;
     bool use_fp16_tc     = false;
 
     std::vector<std::unique_ptr<GpuGdnReplica>> reps;
@@ -3803,6 +3781,29 @@ struct GdnGpuTrainer::Impl {
         }
     }
 
+    // Assembles `streams` windows into the pinned buffers; returns the number of loss targets.
+    int stage_batch(GpuGdnReplica& rep, std::vector<int>& positions, int start, int end,
+                    int streams, int length, size_t offset) const
+    {
+        int active = 0;
+        for (int b = 0; b < streams; ++b) {
+            const size_t at = offset + static_cast<size_t>(b) * static_cast<size_t>(length);
+            active += assembler->fill(start, end, positions[static_cast<size_t>(b)], length,
+                                      rep.h_seq_in.ptr + at, rep.h_seq_tgt.ptr + at,
+                                      rep.h_seq_rst.ptr + at, rep.h_seq_msk.ptr + at);
+        }
+        return active;
+    }
+
+    static void upload_batch(GpuGdnReplica& rep, int micro, size_t offset, size_t tokens, int active) {
+        rep.d_seq_in.upload_async(rep.h_seq_in.ptr + offset, tokens, rep.stream);
+        rep.d_seq_tgt.upload_async(rep.h_seq_tgt.ptr + offset, tokens, rep.stream);
+        rep.d_seq_rst.upload_async(rep.h_seq_rst.ptr + offset, tokens, rep.stream);
+        rep.d_seq_msk.upload_async(rep.h_seq_msk.ptr + offset, tokens, rep.stream);
+        rep.h_active.ptr[micro] = static_cast<float>(active);
+        rep.d_active_count.upload_async(rep.h_active.ptr + micro, 1, rep.stream);
+    }
+
     void enqueue_replica_microsteps(GpuGdnReplica& rep) {
         CUDA_CHECK(cudaSetDevice(rep.device_id));
 
@@ -3843,19 +3844,20 @@ struct GdnGpuTrainer::Impl {
             blk.gg_norm2.zero_async(rep.stream);
         }
 
+        // The previous step has finished reading the staging buffers once the stream is idle.
+        CUDA_CHECK(cudaStreamSynchronize(rep.stream));
+        std::vector<int> active_per_micro(static_cast<size_t>(grad_accum));
+        for (int acc = 0; acc < grad_accum; ++acc) {
+            active_per_micro[static_cast<size_t>(acc)] = stage_batch(
+                rep, rep.cursors, start_limit, end_limit, B, T, static_cast<size_t>(acc) * static_cast<size_t>(BT));
+        }
+
         for (int acc = 0; acc < grad_accum; ++acc) {
             const float beta_acc = (acc == 0) ? 0.0f : 1.0f;
 
             // 1. Gather next (B, T) token chunks and active mask count
-            rep.d_active_count.zero_async(rep.stream);
-            gdn_prepare_batch_kernel<<<grid_1d(static_cast<size_t>(B), 64), 64, 0, rep.stream>>>(
-                rep.d_ids.ptr,
-                has_reset_flags ? rep.d_reset_flags.ptr : nullptr,
-                has_loss_mask   ? rep.d_loss_mask.ptr   : nullptr,
-                start_limit, end_limit, B, T,
-                rep.d_cursors.ptr, rep.d_seq_in.ptr, rep.d_seq_tgt.ptr,
-                rep.d_seq_rst.ptr, rep.d_seq_msk.ptr, rep.d_active_count.ptr);
-            CUDA_CHECK(cudaGetLastError());
+            upload_batch(rep, acc, static_cast<size_t>(acc) * static_cast<size_t>(BT),
+                         static_cast<size_t>(BT), active_per_micro[static_cast<size_t>(acc)]);
 
             // 2. Embed forward -> layer 0 x_in
             gdn_embed_forward_kernel<<<grid_1d(static_cast<size_t>(BT) * D, 256), 256, 0, rep.stream>>>(
@@ -4146,8 +4148,7 @@ GdnGpuTrainer::GdnGpuTrainer(
     st.start_limit     = train_start;
     st.end_limit       = train_end;
     st.step            = model.t_adam;
-    st.has_reset_flags = (reset_flags != nullptr && reset_flags->size() == ids.size());
-    st.has_loss_mask   = (loss_mask != nullptr && loss_mask->size() == ids.size());
+    st.assembler = std::make_unique<BatchAssembler>(ids, reset_flags, loss_mask);
     {
         cudaDeviceProp prop{};
         CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
@@ -4164,16 +4165,9 @@ GdnGpuTrainer::GdnGpuTrainer(
     int km1 = std::max(0, K - 1);
     int C3 = 3 * D;
 
-    int span = std::max(1, st.end_limit - st.start_limit);
-    RNG rng(seed + 1337);
-    std::vector<int> all_cursors(static_cast<size_t>(batch_size));
-    for (int b = 0; b < batch_size; ++b) {
-        int base = st.start_limit + static_cast<int>((static_cast<int64_t>(b) * span) / batch_size);
-        int jitter = (span > batch_size * 4) ? rng.below(span / batch_size) : 0;
-        int pos = base + jitter;
-        if (pos >= st.end_limit) pos = st.start_limit;
-        all_cursors[static_cast<size_t>(b)] = pos;
-    }
+    const std::vector<int> all_cursors = stream_positions(
+        st.start_limit, st.end_limit, batch_size, seed,
+        static_cast<int64_t>(model.t_adam) * st.grad_accum * seq_len);
 
     st.reps.resize(static_cast<size_t>(st.ngpus));
     st.can_p2p.assign(static_cast<size_t>(st.ngpus), false);
@@ -4196,12 +4190,14 @@ GdnGpuTrainer::GdnGpuTrainer(
         CUBLAS_CHECK(cublasCreate(&rep->cublas));
         CUBLAS_CHECK(cublasSetStream(rep->cublas, rep->stream));
 
-        rep->d_ids.upload(ids.data(), ids.size());
-        if (st.has_reset_flags) rep->d_reset_flags.upload(reset_flags->data(), reset_flags->size());
-        if (st.has_loss_mask)   rep->d_loss_mask.upload(loss_mask->data(), loss_mask->size());
-
-        rep->d_cursors.upload(all_cursors.data() + cursor_offset, static_cast<size_t>(B));
+        rep->cursors.assign(all_cursors.begin() + cursor_offset, all_cursors.begin() + cursor_offset + B);
         cursor_offset += B;
+        const size_t staged = static_cast<size_t>(BT) * static_cast<size_t>(st.grad_accum);
+        rep->h_seq_in.allocate(staged);
+        rep->h_seq_tgt.allocate(staged);
+        rep->h_seq_rst.allocate(staged);
+        rep->h_seq_msk.allocate(staged);
+        rep->h_active.allocate(static_cast<size_t>(st.grad_accum));
         rep->d_seq_in.allocate(static_cast<size_t>(BT));
         rep->d_seq_tgt.allocate(static_cast<size_t>(BT));
         rep->d_seq_rst.allocate(static_cast<size_t>(BT));
@@ -4217,13 +4213,20 @@ GdnGpuTrainer::GdnGpuTrainer(
         if (!st.cfg.tie_weights) rep->d_gW_head.allocate(model.W_head.size());
 
         if (g == 0) {
-            rep->d_m_embed.allocate(model.embed.size());   rep->d_v_embed.allocate(model.embed.size());
-            rep->d_m_embed.zero_async(rep->stream);        rep->d_v_embed.zero_async(rep->stream);
-            rep->d_mg_final.allocate(model.g_final.size()); rep->d_vg_final.allocate(model.g_final.size());
-            rep->d_mg_final.zero_async(rep->stream);        rep->d_vg_final.zero_async(rep->stream);
+            auto alloc_mv = [&](DeviceBuffer<float>& m, DeviceBuffer<float>& v,
+                                const std::vector<float>& hm, const std::vector<float>& hv,
+                                size_t n) {
+                m.allocate(n); v.allocate(n);
+                if (hm.size() == n && hv.size() == n) {
+                    m.upload(hm.data(), n); v.upload(hv.data(), n);
+                } else {
+                    m.zero_async(rep->stream); v.zero_async(rep->stream);
+                }
+            };
+            alloc_mv(rep->d_m_embed, rep->d_v_embed, model.m_embed, model.v_embed, model.embed.size());
+            alloc_mv(rep->d_mg_final, rep->d_vg_final, model.mg_final, model.vg_final, model.g_final.size());
             if (!st.cfg.tie_weights) {
-                rep->d_mW_head.allocate(model.W_head.size()); rep->d_vW_head.allocate(model.W_head.size());
-                rep->d_mW_head.zero_async(rep->stream);       rep->d_vW_head.zero_async(rep->stream);
+                alloc_mv(rep->d_mW_head, rep->d_vW_head, model.mW_head, model.vW_head, model.W_head.size());
             }
         }
 
@@ -4265,23 +4268,29 @@ GdnGpuTrainer::GdnGpuTrainer(
             g_blk.gW_down.allocate(h_blk.W_down.size());
 
             if (g == 0) {
-                auto alloc_mv = [&](DeviceBuffer<float>& m, DeviceBuffer<float>& v, size_t n) {
+                auto alloc_mv = [&](DeviceBuffer<float>& m, DeviceBuffer<float>& v,
+                                    const std::vector<float>& hm, const std::vector<float>& hv,
+                                    size_t n) {
                     m.allocate(n); v.allocate(n);
-                    m.zero_async(rep->stream); v.zero_async(rep->stream);
+                    if (hm.size() == n && hv.size() == n) {
+                        m.upload(hm.data(), n); v.upload(hv.data(), n);
+                    } else {
+                        m.zero_async(rep->stream); v.zero_async(rep->stream);
+                    }
                 };
-                alloc_mv(g_blk.mg_norm1, g_blk.vg_norm1, h_blk.g_norm1.size());
-                alloc_mv(g_blk.mW_qkv,   g_blk.vW_qkv,   h_blk.W_qkv.size());
-                alloc_mv(g_blk.mconv_w,  g_blk.vconv_w,  h_blk.conv_w.size());
-                alloc_mv(g_blk.mconv_b,  g_blk.vconv_b,  h_blk.conv_b.size());
-                alloc_mv(g_blk.mW_ab,    g_blk.vW_ab,    h_blk.W_ab.size());
-                alloc_mv(g_blk.mb_ab,    g_blk.vb_ab,    h_blk.b_ab.size());
-                alloc_mv(g_blk.mg_onorm, g_blk.vg_onorm, h_blk.g_onorm.size());
-                alloc_mv(g_blk.mW_g,     g_blk.vW_g,     h_blk.W_g.size());
-                alloc_mv(g_blk.mW_o,     g_blk.vW_o,     h_blk.W_o.size());
-                alloc_mv(g_blk.mg_norm2, g_blk.vg_norm2, h_blk.g_norm2.size());
-                alloc_mv(g_blk.mW_gate,  g_blk.vW_gate,  h_blk.W_gate.size());
-                alloc_mv(g_blk.mW_up,    g_blk.vW_up,    h_blk.W_up.size());
-                alloc_mv(g_blk.mW_down,  g_blk.vW_down,  h_blk.W_down.size());
+                alloc_mv(g_blk.mg_norm1, g_blk.vg_norm1, h_blk.mg_norm1, h_blk.vg_norm1, h_blk.g_norm1.size());
+                alloc_mv(g_blk.mW_qkv,   g_blk.vW_qkv,   h_blk.mW_qkv,   h_blk.vW_qkv,   h_blk.W_qkv.size());
+                alloc_mv(g_blk.mconv_w,  g_blk.vconv_w,  h_blk.mconv_w,  h_blk.vconv_w,  h_blk.conv_w.size());
+                alloc_mv(g_blk.mconv_b,  g_blk.vconv_b,  h_blk.mconv_b,  h_blk.vconv_b,  h_blk.conv_b.size());
+                alloc_mv(g_blk.mW_ab,    g_blk.vW_ab,    h_blk.mW_ab,    h_blk.vW_ab,    h_blk.W_ab.size());
+                alloc_mv(g_blk.mb_ab,    g_blk.vb_ab,    h_blk.mb_ab,    h_blk.vb_ab,    h_blk.b_ab.size());
+                alloc_mv(g_blk.mg_onorm, g_blk.vg_onorm, h_blk.mg_onorm, h_blk.vg_onorm, h_blk.g_onorm.size());
+                alloc_mv(g_blk.mW_g,     g_blk.vW_g,     h_blk.mW_g,     h_blk.vW_g,     h_blk.W_g.size());
+                alloc_mv(g_blk.mW_o,     g_blk.vW_o,     h_blk.mW_o,     h_blk.vW_o,     h_blk.W_o.size());
+                alloc_mv(g_blk.mg_norm2, g_blk.vg_norm2, h_blk.mg_norm2, h_blk.vg_norm2, h_blk.g_norm2.size());
+                alloc_mv(g_blk.mW_gate,  g_blk.vW_gate,  h_blk.mW_gate,  h_blk.vW_gate,  h_blk.W_gate.size());
+                alloc_mv(g_blk.mW_up,    g_blk.vW_up,    h_blk.mW_up,    h_blk.vW_up,    h_blk.W_up.size());
+                alloc_mv(g_blk.mW_down,  g_blk.vW_down,  h_blk.mW_down,  h_blk.vW_down,  h_blk.W_down.size());
             }
 
             if (conv_buf_sz > 0) {
@@ -4371,7 +4380,6 @@ GdnGpuTrainer::GdnGpuTrainer(
                 max_p = std::max(max_p, static_cast<size_t>(F) * D);
                 rep->d_peer_buf.allocate(max_p);
             }
-            rep->d_ev_cursors.allocate(static_cast<size_t>(B));
             if (conv_buf_sz > 0) rep->d_ev_conv_buf.allocate(conv_buf_sz);
             rep->d_ev_S.allocate(s_cur_sz);
             rep->d_eval_loss.allocate(1);
@@ -4404,6 +4412,14 @@ GdnGpuTrainer::GdnGpuTrainer(
            (dh == 64) ? "dh64-reg" : "generic",
            st.use_fp16_tc ? "FP16-TensorCore(FP32-acc)" : "FP32",
            (st.ngpus <= 1) ? "single-gpu" : (any_p2p ? "P2P" : "pinned-host"));
+    for (int g = 0; g < st.ngpus; ++g) {
+        size_t free_bytes = 0, total_bytes = 0;
+        CUDA_CHECK(cudaSetDevice(g));
+        CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+        printf("[gdn-v3-gpu] GPU %d memory in use: %.1f of %.1f GB\n", g,
+               static_cast<double>(total_bytes - free_bytes) / 1e9, static_cast<double>(total_bytes) / 1e9);
+    }
+    CUDA_CHECK(cudaSetDevice(0));
     fflush(stdout);
 }
 
@@ -4578,18 +4594,10 @@ float GdnGpuTrainer::eval_bptt_loss(int val_start, int val_end, int num_streams,
                 val_start + static_cast<int>((static_cast<int64_t>(gs) * (span - T)) /
                                              std::max(1, total_streams));
         }
-        rep0.d_ev_cursors.upload_async(ev_cur.data(), static_cast<size_t>(chunk), rep0.stream);
-        rep0.d_active_count.zero_async(rep0.stream);
         rep0.d_eval_loss.zero_async(rep0.stream);
-
-        gdn_prepare_batch_kernel<<<grid_1d(static_cast<size_t>(chunk), 64), 64, 0, rep0.stream>>>(
-            rep0.d_ids.ptr,
-            st.has_reset_flags ? rep0.d_reset_flags.ptr : nullptr,
-            st.has_loss_mask   ? rep0.d_loss_mask.ptr   : nullptr,
-            val_start, val_end - 1, chunk, T,
-            rep0.d_ev_cursors.ptr, rep0.d_seq_in.ptr, rep0.d_seq_tgt.ptr,
-            rep0.d_seq_rst.ptr, rep0.d_seq_msk.ptr, rep0.d_active_count.ptr);
-        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaStreamSynchronize(rep0.stream));
+        const int active = st.stage_batch(rep0, ev_cur, val_start, val_end - 1, chunk, T, 0);
+        st.upload_batch(rep0, 0, 0, static_cast<size_t>(BT), active);
 
         gdn_embed_forward_kernel<<<grid_1d(static_cast<size_t>(BT) * D, 256), 256, 0, rep0.stream>>>(
             rep0.d_seq_in.ptr, rep0.d_embed.ptr, rep0.layers[0].x_in.ptr, BT, D, V);
@@ -4748,6 +4756,69 @@ void GdnGpuTrainer::download_weights(GDNModel& model) const {
         g_blk.W_down.download(h_blk.W_down.data(),   h_blk.W_down.size());
     }
     model.t_adam = st.step;
+}
+
+void GdnGpuTrainer::download_optimizer_state(GDNModel& model) const {
+    const auto& st = *impl_;
+    const auto& rep0 = *st.reps[0];
+    CUDA_CHECK(cudaSetDevice(0));
+    CUDA_CHECK(cudaStreamSynchronize(rep0.stream));
+    model.m_embed.resize(model.embed.size()); model.v_embed.resize(model.embed.size());
+    model.mg_final.resize(model.g_final.size()); model.vg_final.resize(model.g_final.size());
+    rep0.d_m_embed.download(model.m_embed.data(), model.m_embed.size());
+    rep0.d_v_embed.download(model.v_embed.data(), model.v_embed.size());
+    rep0.d_mg_final.download(model.mg_final.data(), model.mg_final.size());
+    rep0.d_vg_final.download(model.vg_final.data(), model.vg_final.size());
+    if (!st.cfg.tie_weights) {
+        model.mW_head.resize(model.W_head.size()); model.vW_head.resize(model.W_head.size());
+        rep0.d_mW_head.download(model.mW_head.data(), model.mW_head.size());
+        rep0.d_vW_head.download(model.vW_head.data(), model.vW_head.size());
+    }
+    for (int l = 0; l < st.cfg.num_layers; ++l) {
+        const auto& src = rep0.layers[static_cast<size_t>(l)];
+        auto& dst = model.layers[static_cast<size_t>(l)];
+        dst.mg_norm1.resize(dst.g_norm1.size()); dst.vg_norm1.resize(dst.g_norm1.size());
+        dst.mW_qkv.resize(dst.W_qkv.size()); dst.vW_qkv.resize(dst.W_qkv.size());
+        dst.mconv_w.resize(dst.conv_w.size()); dst.vconv_w.resize(dst.conv_w.size());
+        dst.mconv_b.resize(dst.conv_b.size()); dst.vconv_b.resize(dst.conv_b.size());
+        dst.mW_ab.resize(dst.W_ab.size()); dst.vW_ab.resize(dst.W_ab.size());
+        dst.mb_ab.resize(dst.b_ab.size()); dst.vb_ab.resize(dst.b_ab.size());
+        dst.mg_onorm.resize(dst.g_onorm.size()); dst.vg_onorm.resize(dst.g_onorm.size());
+        dst.mW_g.resize(dst.W_g.size()); dst.vW_g.resize(dst.W_g.size());
+        dst.mW_o.resize(dst.W_o.size()); dst.vW_o.resize(dst.W_o.size());
+        dst.mg_norm2.resize(dst.g_norm2.size()); dst.vg_norm2.resize(dst.g_norm2.size());
+        dst.mW_gate.resize(dst.W_gate.size()); dst.vW_gate.resize(dst.W_gate.size());
+        dst.mW_up.resize(dst.W_up.size()); dst.vW_up.resize(dst.W_up.size());
+        dst.mW_down.resize(dst.W_down.size()); dst.vW_down.resize(dst.W_down.size());
+        src.mg_norm1.download(dst.mg_norm1.data(), dst.mg_norm1.size());
+        src.vg_norm1.download(dst.vg_norm1.data(), dst.vg_norm1.size());
+        src.mW_qkv.download(dst.mW_qkv.data(), dst.mW_qkv.size());
+        src.vW_qkv.download(dst.vW_qkv.data(), dst.vW_qkv.size());
+        src.mconv_w.download(dst.mconv_w.data(), dst.mconv_w.size());
+        src.vconv_w.download(dst.vconv_w.data(), dst.vconv_w.size());
+        src.mconv_b.download(dst.mconv_b.data(), dst.mconv_b.size());
+        src.vconv_b.download(dst.vconv_b.data(), dst.vconv_b.size());
+        src.mW_ab.download(dst.mW_ab.data(), dst.mW_ab.size());
+        src.vW_ab.download(dst.vW_ab.data(), dst.vW_ab.size());
+        src.mb_ab.download(dst.mb_ab.data(), dst.mb_ab.size());
+        src.vb_ab.download(dst.vb_ab.data(), dst.vb_ab.size());
+        src.mg_onorm.download(dst.mg_onorm.data(), dst.mg_onorm.size());
+        src.vg_onorm.download(dst.vg_onorm.data(), dst.vg_onorm.size());
+        src.mW_g.download(dst.mW_g.data(), dst.mW_g.size());
+        src.vW_g.download(dst.vW_g.data(), dst.vW_g.size());
+        src.mW_o.download(dst.mW_o.data(), dst.mW_o.size());
+        src.vW_o.download(dst.vW_o.data(), dst.vW_o.size());
+        src.mg_norm2.download(dst.mg_norm2.data(), dst.mg_norm2.size());
+        src.vg_norm2.download(dst.vg_norm2.data(), dst.vg_norm2.size());
+        src.mW_gate.download(dst.mW_gate.data(), dst.mW_gate.size());
+        src.vW_gate.download(dst.vW_gate.data(), dst.vW_gate.size());
+        src.mW_up.download(dst.mW_up.data(), dst.mW_up.size());
+        src.vW_up.download(dst.vW_up.data(), dst.vW_up.size());
+        src.mW_down.download(dst.mW_down.data(), dst.mW_down.size());
+        src.vW_down.download(dst.vW_down.data(), dst.vW_down.size());
+    }
+    model.t_adam = st.step;
+    model.optimizer_state_loaded = true;
 }
 
 } // namespace cuda
