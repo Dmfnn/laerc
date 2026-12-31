@@ -1,5 +1,6 @@
 """Offline tests of the data pipeline; with an ngrc binary present they also feed it the output."""
 from pathlib import Path
+import os
 import subprocess
 import sys
 import tempfile
@@ -14,6 +15,7 @@ from data_pipeline.recipes import RECIPES  # noqa: E402
 from data_pipeline.synthetic import IdentityDialogs, Identity, ToolDialogs  # noqa: E402
 from data_pipeline.text import clean  # noqa: E402
 from data_pipeline.writer import CorpusWriter  # noqa: E402
+from environment import Environment  # noqa: E402
 
 
 class Rows:
@@ -70,6 +72,23 @@ class PipelineTests(unittest.TestCase):
             path = Path(directory) / 'docs.txt'
             CorpusWriter(path, 10 ** 9, retry_delay=0).write(producer)
             self.assertEqual(path.read_text(encoding='utf-8').count('<|eod|>'), 3)
+
+    def test_environment_selects_paths_and_newest_artifact(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            server = Environment.detect(root / 'absent', {'GYDRA_HOME': directory})
+            self.assertEqual((server.work_dir, server.session_hours), (root / 'work', 0.0))
+            (server.input_dir / 'nested').mkdir(parents=True)
+            server.work_dir.mkdir()
+            old, new = server.input_dir / 'nested' / 'model.ckpt', server.work_dir / 'model.ckpt'
+            for stamp, path in enumerate((old, new), start=1):
+                path.write_bytes(b'x')
+                os.utime(path, (stamp, stamp))
+            self.assertEqual(server.find_artifact('model.ckpt'), new)
+            with self.assertRaises(FileNotFoundError):
+                server.require_artifact('missing.bin')
+            (root / 'working').mkdir()
+            self.assertEqual(Environment.detect(root, {}).work_dir, root / 'working' / 'ngrc')
 
     def test_recipe_weights_are_shares(self):
         for sources in RECIPES.values():

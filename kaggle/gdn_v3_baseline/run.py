@@ -1,10 +1,11 @@
-"""Kaggle pipeline: download the data, build the corpora once, train in resumable sessions.
+"""Training pipeline: download the data, build the corpora once, train in resumable runs.
 
-    python3 run.py corpus     # CPU session: download datasets and build both corpora
-    python3 run.py pretrain   # GPU sessions, repeat until all steps are done
-    python3 run.py sft        # GPU session(s) after pretraining
+    python3 run.py corpus     # CPU is enough: download datasets and build both corpora
+    python3 run.py pretrain   # GPU, repeat until all steps are done
+    python3 run.py sft        # GPU, after pretraining
 
-Attach the outputs of earlier sessions as input datasets: corpora and checkpoints are found there.
+On Kaggle attach the outputs of earlier sessions as inputs. On any other machine put them
+under $GYDRA_HOME/input (default ~/gydra/input); results are written to $GYDRA_HOME/work.
 """
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,13 +14,9 @@ import shutil
 import subprocess
 
 from data_pipeline.prepare import prepare, verify
+from environment import Environment
 
 SOURCE_DIR = Path(__file__).resolve().parent
-WORK_DIR = Path('/kaggle/working/ngrc')
-TEXT_DIR = Path('/kaggle/temp/ngrc-text')  # raw text is large and not worth keeping in the output
-INPUT_DIR = Path('/kaggle/input')
-
-SESSION_HOURS = 10.5
 
 
 @dataclass(frozen=True)
@@ -58,62 +55,66 @@ PHASES = {
 }
 
 
-def run(*args):
-    print('[kaggle] running', ' '.join(args), flush=True)
-    subprocess.run(args, cwd=WORK_DIR, check=True)
+class Pipeline:
+    """Runs the stages inside one environment."""
 
+    def __init__(self, environment):
+        self._env = environment
 
-def find_artifact(name):
-    """Returns the newest file of that name from this session or an attached dataset."""
-    matches = [path for path in (WORK_DIR / name,) if path.is_file()]
-    matches += [path for path in INPUT_DIR.rglob(name) if path.is_file()]
-    return max(matches, key=lambda path: path.stat().st_mtime, default=None)
+    def build_corpora(self):
+        self._build_engine(use_cuda=False)
+        for phase in PHASES.values():
+            if self._env.find_artifact(f'{phase.name}.tok') is None:
+                verify(phase.recipe)
+        for phase in PHASES.values():
+            self._prepare_corpus(phase)
 
+    def train(self, phase):
+        self._build_engine(use_cuda=True)
+        corpus = self._prepare_corpus(phase)
+        model = f'{phase.name}.bin'
+        args = ['./ngrc', 'train', corpus, '--out', model,
+                '--max-hours', str(self._env.session_hours), *phase.train_args]
+        checkpoint = self._env.find_artifact(f'{model}.ckpt')
+        if checkpoint is not None:
+            args += ['--resume', str(checkpoint)]
+        elif phase.init_from:
+            args += ['--init', str(self._env.require_artifact(f'{phase.init_from}.bin'))]
+        self._run(*args)
+        self._run('./ngrc', 'quantize', model, '--q4', '--out', f'{phase.name}_q4.bin')
 
-def prepare_workspace(use_cuda):
-    WORK_DIR.mkdir(parents=True, exist_ok=True)
-    for name in ('src', 'archive'):
-        shutil.copytree(SOURCE_DIR / name, WORK_DIR / name, dirs_exist_ok=True)
-    shutil.copy2(SOURCE_DIR / 'Makefile', WORK_DIR / 'Makefile')
-    run('make', f'USE_CUDA={int(use_cuda)}')
+    def _run(self, *args):
+        print('[pipeline] running', ' '.join(args), flush=True)
+        subprocess.run(args, cwd=self._env.work_dir, check=True)
 
+    def _build_engine(self, use_cuda):
+        work_dir = self._env.work_dir
+        work_dir.mkdir(parents=True, exist_ok=True)
+        for name in ('src', 'archive'):
+            shutil.copytree(SOURCE_DIR / name, work_dir / name, dirs_exist_ok=True)
+        shutil.copy2(SOURCE_DIR / 'Makefile', work_dir / 'Makefile')
+        # Objects of another machine or CUDA version must not be reused.
+        self._run('make', 'clean')
+        self._run('make', f'USE_CUDA={int(use_cuda)}')
 
-def require(name):
-    path = find_artifact(name)
-    if path is None:
-        raise FileNotFoundError(f'{name} not found: attach the output of the session that produced it')
-    return str(path)
+    def _prepare_corpus(self, phase):
+        """Resuming relies on an unchanged corpus, so an existing one is always reused."""
+        existing = self._env.find_artifact(f'{phase.name}.tok')
+        if existing is not None:
+            return str(existing)
 
-
-def prepare_corpus(phase):
-    """Resuming relies on an unchanged corpus, so an existing one is always reused."""
-    existing = find_artifact(f'{phase.name}.tok')
-    if existing is not None:
-        return str(existing)
-
-    args = ['./ngrc', 'build-corpus', '--tokens', str(phase.tokens), '--out', f'{phase.name}.tok']
-    for path, weight in prepare(phase.recipe, TEXT_DIR):
-        args += ['--source', f'{path}:{weight}:tagged']
-    if phase.tokenizer_from:
-        donor = find_artifact(f'{phase.tokenizer_from}.tok') or require(f'{phase.tokenizer_from}.bin')
-        args += ['--tokenizer', str(donor)]
-    else:
-        args += ['--bpe-size', '16384', '--bpe-bytes', str(32 * 1024 * 1024)]
-    run(*args)
-    shutil.rmtree(TEXT_DIR)
-    return f'{phase.name}.tok'
-
-
-def train(phase, corpus):
-    model = f'{phase.name}.bin'
-    args = ['./ngrc', 'train', corpus, '--out', model, '--max-hours', str(SESSION_HOURS), *phase.train_args]
-    checkpoint = find_artifact(f'{model}.ckpt')
-    if checkpoint is not None:
-        args += ['--resume', str(checkpoint)]
-    elif phase.init_from:
-        args += ['--init', require(f'{phase.init_from}.bin')]
-    run(*args)
-    run('./ngrc', 'quantize', model, '--q4', '--out', f'{phase.name}_q4.bin')
+        args = ['./ngrc', 'build-corpus', '--tokens', str(phase.tokens), '--out', f'{phase.name}.tok']
+        for path, weight in prepare(phase.recipe, self._env.text_dir):
+            args += ['--source', f'{path}:{weight}:tagged']
+        if phase.tokenizer_from:
+            donor = (self._env.find_artifact(f'{phase.tokenizer_from}.tok')
+                     or self._env.require_artifact(f'{phase.tokenizer_from}.bin'))
+            args += ['--tokenizer', str(donor)]
+        else:
+            args += ['--bpe-size', '16384', '--bpe-bytes', str(32 * 1024 * 1024)]
+        self._run(*args)
+        shutil.rmtree(self._env.text_dir)
+        return f'{phase.name}.tok'
 
 
 def main():
@@ -121,17 +122,11 @@ def main():
     parser.add_argument('stage', choices=('corpus', *PHASES))
     stage = parser.parse_args().stage
 
+    pipeline = Pipeline(Environment.detect())
     if stage == 'corpus':
-        prepare_workspace(use_cuda=False)
-        for phase in PHASES.values():
-            if find_artifact(f'{phase.name}.tok') is None:
-                verify(phase.recipe)
-        for phase in PHASES.values():
-            prepare_corpus(phase)
-        return
-    prepare_workspace(use_cuda=True)
-    phase = PHASES[stage]
-    train(phase, prepare_corpus(phase))
+        pipeline.build_corpora()
+    else:
+        pipeline.train(PHASES[stage])
 
 
 if __name__ == '__main__':
