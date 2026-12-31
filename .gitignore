@@ -5,3 +5,4 @@
 ngrc
 tests/unit_tests
 kaggle.json
+__pycache__/

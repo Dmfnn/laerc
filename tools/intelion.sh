@@ -111,7 +111,7 @@ checkpoint_notebook, pretrain_dataset, sft_notebook = sys.argv[2:]
 def fetch(download, handle, path, folder):
     """Downloads one file; a marker keeps finished downloads from being repeated."""
     target = root / folder
-    marker = target / '.complete'
+    marker = target / '.gydra-downloaded'
     if marker.is_file() and marker.read_text() == handle:
         print(f'[download] {path}: already present')
         return
