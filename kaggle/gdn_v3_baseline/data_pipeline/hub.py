@@ -9,9 +9,13 @@ class HubDataset:
         self.config = config
         self.split = split
 
-    def rows(self):
+    def stream(self):
+        """Iterable dataset whose position can be saved with state_dict and restored later."""
         from datasets import load_dataset  # imported lazily: not needed for synthetic data
-        return iter(load_dataset(self.repo, self.config, split=self.split, streaming=True))
+        return load_dataset(self.repo, self.config, split=self.split, streaming=True)
+
+    def rows(self):
+        return iter(self.stream())
 
     def __str__(self):
         return f'{self.repo}[{self.config or "default"}]'

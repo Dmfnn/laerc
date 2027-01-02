@@ -1,4 +1,5 @@
 #pragma once
+#include "corpus.hpp"
 #include "common.hpp"
 #include "gdn.hpp"
 #include "gdn_quant.hpp"
@@ -16,7 +17,8 @@ inline FileKind detect_file_kind(const std::string& path) {
     if (!guard) throw std::runtime_error("cannot open " + path);
     char magic[4] = {};
     if (fread(magic, 1, sizeof(magic), guard.get()) != sizeof(magic)) return FileKind::Unknown;
-    if (std::memcmp(magic, "TOK1", 4) == 0) return FileKind::TokenCorpus;
+    TokenWidth width;
+    if (token_width_of(magic, width)) return FileKind::TokenCorpus;
     if (std::memcmp(magic, "GDN1", 4) == 0) return FileKind::Model;
     if (std::memcmp(magic, "GDN2", 4) == 0) return FileKind::Checkpoint;
     if (std::memcmp(magic, "GDQ1", 4) == 0) return FileKind::QuantizedModel;

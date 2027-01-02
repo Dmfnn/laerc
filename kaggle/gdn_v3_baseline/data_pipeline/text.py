@@ -19,9 +19,19 @@ def clean(text):
     return _EXTRA_BLANK_LINES.sub('\n\n', text).strip()
 
 
+_CYRILLIC = re.compile(r'[\u0400-\u04ff]')
+_LATIN = re.compile(r'[A-Za-z]')
+_LETTER = re.compile(r'[^\W\d_]')
+_WORD = re.compile(r'\w+')
+_BOILERPLATE = re.compile(
+    r'(cookies?\b.{0,40}\b(policy|consent)|all rights reserved|add to (cart|basket)|subscribe to our|'
+    r'все права защищены|добавить в корзину|политик[аеуи] конфиденциальности|оставить комментарий)',
+    re.IGNORECASE)
+
+
 def cyrillic_share(text):
-    cyrillic = sum(1 for char in text if '\u0400' <= char <= '\u04ff')
-    latin = sum(1 for char in text if char.isascii() and char.isalpha())
+    cyrillic = len(_CYRILLIC.findall(text))
+    latin = len(_LATIN.findall(text))
     return cyrillic / max(1, cyrillic + latin)
 
 
@@ -39,7 +49,7 @@ class DocumentFilter:
         share = cyrillic_share(text)
         if (self._language == 'ru' and share < 0.7) or (self._language == 'en' and share > 0.1):
             return False
-        letters = sum(1 for char in text if char.isalpha())
+        letters = len(_LETTER.findall(text))
         if letters / len(text) < 0.6:
             return False
         lines = [line for line in text.split('\n') if line.strip()]
@@ -49,3 +59,16 @@ class DocumentFilter:
             if Counter(lines).most_common(1)[0][1] > max(3, len(lines) // 5):
                 return False
         return True
+
+
+class StrictDocumentFilter(DocumentFilter):
+    """Additionally rejects shop and site boilerplate and text that keeps repeating itself."""
+
+    def accepts(self, text):
+        if not super().accepts(text) or len(_BOILERPLATE.findall(text)) >= 2:
+            return False
+        words = _WORD.findall(text.lower())
+        if len(words) < 40:
+            return False
+        trigrams = list(zip(words, words[1:], words[2:]))
+        return len(set(trigrams)) / len(trigrams) >= 0.85

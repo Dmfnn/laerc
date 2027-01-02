@@ -3,6 +3,7 @@
     python3 run.py corpus     # CPU is enough: download datasets and build both corpora
     python3 run.py pretrain   # GPU, repeat until all steps are done
     python3 run.py sft        # GPU, after pretraining
+    python3 run.py corpus-large --shards 10   # CPU: 1B token shards, repeat until all are built
 
 On Kaggle attach the outputs of earlier sessions as inputs. On any other machine put them
 under $GYDRA_HOME/input (default ~/gydra/input); results are written to $GYDRA_HOME/work.
@@ -13,6 +14,7 @@ import argparse
 import shutil
 import subprocess
 
+from data_pipeline.large import ShardedCorpusBuilder
 from data_pipeline.prepare import prepare, verify
 from environment import Environment
 
@@ -42,7 +44,7 @@ PHASES = {
             '--val-every', '1000', '--save-every', '1000', '--log-every', '100'),
     ),
     'sft': Phase(
-        name='gydra_sft',
+        name='gydra_sft_v2',  # new recipe: must not pick up files of the first one
         recipe='sft',
         tokens=40_000_000,
         train_args=(
@@ -68,6 +70,15 @@ class Pipeline:
                 verify(phase.recipe)
         for phase in PHASES.values():
             self._prepare_corpus(phase)
+
+    def build_large_corpus(self, shards, hours):
+        """Shards reuse the tokenizer of the first model, so its weights can be trained further."""
+        donor = (self._env.find_artifact('gydra_pretrain.tok')
+                 or self._env.require_artifact('gydra_pretrain.bin'))
+        self._build_engine(use_cuda=False)
+        ShardedCorpusBuilder(
+            self._env.work_dir / 'ngrc', donor, self._env.work_dir / 'large',
+            self._env.text_dir, self._env.input_dir).build(shards, hours)
 
     def train(self, phase):
         self._build_engine(use_cuda=True)
@@ -119,11 +130,16 @@ class Pipeline:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('stage', choices=('corpus', *PHASES))
-    stage = parser.parse_args().stage
+    parser.add_argument('stage', choices=('corpus', 'corpus-large', *PHASES))
+    parser.add_argument('--shards', type=int, default=10, help='corpus-large: total billions of tokens')
+    parser.add_argument('--hours', type=float, default=11.0, help='corpus-large: time limit of this run')
+    arguments = parser.parse_args()
+    stage = arguments.stage
 
     pipeline = Pipeline(Environment.detect())
-    if stage == 'corpus':
+    if stage == 'corpus-large':
+        pipeline.build_large_corpus(arguments.shards, arguments.hours)
+    elif stage == 'corpus':
         pipeline.build_corpora()
     else:
         pipeline.train(PHASES[stage])

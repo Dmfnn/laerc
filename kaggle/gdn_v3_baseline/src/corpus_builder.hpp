@@ -46,6 +46,7 @@ struct CorpusBuildOptions {
     int64_t          target_tokens = 0;
     int              vocab_size = 16384;
     BpeSampleOptions bpe;
+    TokenWidth       width = TokenWidth::Wide;
 };
 
 // Mixes several datasets into one TOK1 corpus. Documents of all sources are interleaved
@@ -90,7 +91,7 @@ public:
             sources.push_back(std::make_unique<Source>(spec, spec.weight / total_weight_, tokenizer));
         }
 
-        Tok1Writer writer(options_.out_path, tokenizer);
+        Tok1Writer writer(options_.out_path, tokenizer, options_.width);
         int64_t next_report = 0;
         while (writer.token_count() < options_.target_tokens) {
             std::vector<Batch> batches = plan_batches(sources);

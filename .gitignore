@@ -6,3 +6,6 @@ ngrc
 tests/unit_tests
 kaggle.json
 __pycache__/
+gydra-web
+web/tests/web_tests
+gydra-data/

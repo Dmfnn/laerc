@@ -12,7 +12,18 @@
 
 namespace ngrc {
 
+// TOK1 stores 32 bit ids; TOK2 stores 16 bit ids and halves the size of large corpora.
+enum class TokenWidth : int { Wide = 4, Compact = 2 };
+
+inline bool token_width_of(const char magic[4], TokenWidth& width) {
+    if (memcmp(magic, "TOK1", 4) == 0) width = TokenWidth::Wide;
+    else if (memcmp(magic, "TOK2", 4) == 0) width = TokenWidth::Compact;
+    else return false;
+    return true;
+}
+
 struct TokenCorpusHeader {
+    TokenWidth width = TokenWidth::Wide;
     int32_t vocab_size = 0;
     int64_t num_tokens = 0;
 };
@@ -22,7 +33,8 @@ inline bool is_tokenized_file(const std::string& path) {
     if (!guard) return false;
     char magic[4] = {};
     if (fread(magic, 1, 4, guard.get()) != 4) return false;
-    return memcmp(magic, "TOK1", 4) == 0;
+    TokenWidth width;
+    return token_width_of(magic, width);
 }
 
 inline TokenCorpusHeader inspect_token_corpus(const std::string& path) {
@@ -30,8 +42,8 @@ inline TokenCorpusHeader inspect_token_corpus(const std::string& path) {
     if (!guard) throw std::runtime_error("cannot open " + path);
     char magic[4] = {};
     read_exact(guard.get(), magic, 4);
-    if (memcmp(magic, "TOK1", 4) != 0) throw std::runtime_error("not a TOK1 file");
     TokenCorpusHeader hdr;
+    if (!token_width_of(magic, hdr.width)) throw std::runtime_error("not a token corpus");
     hdr.vocab_size = read_i32(guard.get());
     hdr.num_tokens = read_i64(guard.get());
     return hdr;
@@ -91,15 +103,17 @@ inline BPETokenizer train_tokenizer_from_file(
     return tok;
 }
 
-// Streaming writer of the TOK1 format. The file appears under its final name only after
+// Streaming writer of the TOK1 and TOK2 formats. The file appears under its final name only after
 // finish() has patched the token count, so an interrupted run never leaves a torn corpus.
 class Tok1Writer {
 public:
-    Tok1Writer(const std::string& path, const BPETokenizer& tok)
-        : path_(path), tmp_path_(path + ".tmp"), file_(fopen(tmp_path_.c_str(), "wb"))
+    Tok1Writer(const std::string& path, const BPETokenizer& tok, TokenWidth width = TokenWidth::Wide)
+        : path_(path), tmp_path_(path + ".tmp"), file_(fopen(tmp_path_.c_str(), "wb")), width_(width)
     {
+        if (width_ == TokenWidth::Compact && tok.vocab_size() > 65536)
+            throw std::runtime_error("TOK2 holds vocabularies of at most 65536 tokens");
         if (!file_) throw std::runtime_error("cannot open " + tmp_path_ + " for writing");
-        write_exact(file_.get(), "TOK1", 4);
+        write_exact(file_.get(), width_ == TokenWidth::Compact ? "TOK2" : "TOK1", 4);
         write_i32(file_.get(), tok.vocab_size());
         write_i64(file_.get(), 0); // patched by finish()
         tok.save(file_.get());
@@ -117,7 +131,12 @@ public:
 
     void append(const std::vector<int32_t>& ids) {
         if (ids.empty()) return;
-        write_exact(file_.get(), ids.data(), ids.size() * sizeof(int32_t));
+        if (width_ == TokenWidth::Compact) {
+            const std::vector<uint16_t> narrow(ids.begin(), ids.end());
+            write_exact(file_.get(), narrow.data(), narrow.size() * sizeof(uint16_t));
+        } else {
+            write_exact(file_.get(), ids.data(), ids.size() * sizeof(int32_t));
+        }
         count_ += static_cast<int64_t>(ids.size());
     }
 
@@ -141,6 +160,7 @@ private:
     std::string path_;
     std::string tmp_path_;
     FileGuard   file_;
+    TokenWidth  width_;
     int64_t     count_ = 0;
 };
 
@@ -227,7 +247,8 @@ inline void load_token_corpus(
 
     char magic[4] = {};
     read_exact(guard.get(), magic, 4);
-    if (memcmp(magic, "TOK1", 4) != 0) throw std::runtime_error("invalid TOK1 file: " + path);
+    TokenWidth width;
+    if (!token_width_of(magic, width)) throw std::runtime_error("invalid token corpus: " + path);
 
     int32_t vocab_size = read_i32(guard.get());
     int64_t num_tokens = read_i64(guard.get());
@@ -239,12 +260,21 @@ inline void load_token_corpus(
     }
 
     ids.resize(static_cast<size_t>(num_tokens));
-    if (num_tokens > 0) {
-        read_exact(guard.get(), ids.data(), static_cast<size_t>(num_tokens) * sizeof(int32_t));
+    if (width == TokenWidth::Wide) {
+        if (num_tokens > 0) read_exact(guard.get(), ids.data(), ids.size() * sizeof(int32_t));
+    } else {
+        std::vector<uint16_t> block(1 << 20);
+        for (size_t done = 0; done < ids.size();) {
+            const size_t count = std::min(block.size(), ids.size() - done);
+            read_exact(guard.get(), block.data(), count * sizeof(uint16_t));
+            std::copy(block.begin(), block.begin() + static_cast<std::ptrdiff_t>(count),
+                      ids.begin() + static_cast<std::ptrdiff_t>(done));
+            done += count;
+        }
     }
 
     double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    printf("[corpus] loaded TOK1 %s: %zu tokens, vocab=%d (%.2fs)\n",
+    printf("[corpus] loaded %s: %zu tokens, vocab=%d (%.2fs)\n",
            path.c_str(), ids.size(), vocab_size, sec);
 }
 

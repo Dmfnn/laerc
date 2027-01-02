@@ -55,14 +55,28 @@ UNIT_BIN = tests/unit_tests
 $(UNIT_BIN): tests/unit_tests.cpp $(HDR)
 	$(CXX) $(CXXFLAGS) $(ARCH) tests/unit_tests.cpp -o $@ $(LDFLAGS)
 
-test: $(BIN) $(UNIT_BIN)
+WEB_BIN      = gydra-web
+WEB_HDR      = $(wildcard web/server/*/*.hpp) $(HDR)
+WEB_FLAGS    = $(CXXFLAGS) $(ARCH) -Iweb/server
+WEB_TEST_BIN = web/tests/web_tests
+
+$(WEB_BIN): web/server/main.cpp $(WEB_HDR)
+	$(CXX) $(WEB_FLAGS) web/server/main.cpp -o $@ $(LDFLAGS)
+
+$(WEB_TEST_BIN): web/tests/web_tests.cpp $(WEB_HDR)
+	$(CXX) $(WEB_FLAGS) web/tests/web_tests.cpp -o $@ $(LDFLAGS)
+
+web: $(WEB_BIN)
+
+test: $(BIN) $(UNIT_BIN) $(WEB_BIN) $(WEB_TEST_BIN)
 	./$(UNIT_BIN)
+	./$(WEB_TEST_BIN)
 	sh tests/smoke.sh
 	python3 tests/data_pipeline_tests.py
 
-.PHONY: cuda clean test
+.PHONY: cuda clean test web
 cuda:
 	$(MAKE) USE_CUDA=1
 
 clean:
-	rm -f $(BIN) $(UNIT_BIN) main.o cuda_backend.o
+	rm -f $(BIN) $(UNIT_BIN) $(WEB_BIN) $(WEB_TEST_BIN) main.o cuda_backend.o

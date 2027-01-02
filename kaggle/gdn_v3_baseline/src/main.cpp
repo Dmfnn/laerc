@@ -19,7 +19,7 @@ namespace {
 void usage(const char* prog) {
     printf("Usage:\n");
     printf("  %s build-corpus --source PATH:WEIGHT:docs|dialog|tagged [--source ...] --tokens N --out FILE\n", prog);
-    printf("        [--tokenizer FILE | --bpe-size N --bpe-bytes N --bpe-cyrillic-share F] [--threads N]\n");
+    printf("        [--tokenizer FILE | --bpe-size N --bpe-bytes N --bpe-cyrillic-share F] [--threads N] [--compact]\n");
     printf("  %s tokenize <data.txt> [--tokenizer FILE] [--bpe-size N] --out <tokens.bin>\n", prog);
     printf("  %s train    <data.txt|tokens.bin> [--resume FILE.ckpt | --init MODEL] [options]\n", prog);
     printf("  %s quantize <model.bin> [--q4|--q8] --out <model_q.bin>\n", prog);
@@ -64,6 +64,7 @@ void run_build_corpus(int argc, char** argv) {
         else if (option == "--tokenizer") tokenizer_path = args.value();
         else if (option == "--threads") threads = args.integer();
         else if (option == "--out") options.out_path = args.value();
+        else if (option == "--compact") options.width = TokenWidth::Compact;
         else args.reject();
     }
     if (options.out_path.empty()) throw std::runtime_error("build-corpus needs --out");
@@ -222,7 +223,7 @@ void run_info(int argc, char** argv) {
     BPETokenizer tok;
     if (kind == FileKind::TokenCorpus) {
         const TokenCorpusHeader header = inspect_token_corpus(path);
-        printf("format: TOK1 vocab=%d tokens=%lld\n", header.vocab_size, static_cast<long long>(header.num_tokens));
+        printf("format: TOK%d vocab=%d tokens=%lld\n", header.width == TokenWidth::Wide ? 1 : 2, header.vocab_size, static_cast<long long>(header.num_tokens));
     } else if (kind == FileKind::Model || kind == FileKind::Checkpoint) {
         GDNModel model;
         load_float_model(path, model, tok);

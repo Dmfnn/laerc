@@ -123,7 +123,7 @@ def fetch(download, handle, path, folder):
 fetch(kagglehub.notebook_output_download, checkpoint_notebook, 'ngrc/gydra_pretrain.bin.ckpt', 'checkpoint')
 fetch(kagglehub.dataset_download, pretrain_dataset, 'ngrc/gydra_pretrain.tok', 'corpus')
 try:
-    fetch(kagglehub.notebook_output_download, sft_notebook, 'ngrc/gydra_sft.tok', 'sft_corpus')
+    fetch(kagglehub.notebook_output_download, sft_notebook, 'ngrc/gydra_sft_v2.tok', 'sft_corpus')
 except Exception as error:  # optional: the sft stage can rebuild this corpus itself
     print(f'[download] no ready SFT corpus ({error}); it will be built before SFT')
 PY
